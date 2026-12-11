@@ -41,7 +41,10 @@ def main(args: list[str]) -> None:
     ):
         config.rollout.agent.admin_api_key = f"harbor-{secrets.token_urlsafe(24)}"
     harbor_cfg = config.harbor
-    validate_harbor_runtime_config(harbor_cfg)
+    validate_harbor_runtime_config(
+        harbor_cfg,
+        sampling_temperature=config.actor.temperature,
+    )
 
     if (
         config.actor.mb_spec.max_tokens_per_mb is not None
@@ -133,7 +136,6 @@ def main(args: list[str]) -> None:
         harbor_config=harbor_cfg_dict,
         gen_args=dict(
             temperature=config.gconfig.temperature,
-            top_p=config.gconfig.top_p,
             max_completion_tokens=config.gconfig.max_new_tokens,
         ),
         trials_root=trials_root,

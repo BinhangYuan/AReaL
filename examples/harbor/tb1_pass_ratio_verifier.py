@@ -22,7 +22,11 @@ from pathlib import Path
 from typing import Any
 
 from harbor.models.verifier.result import VerifierResult
-from harbor.verifier.verifier import Verifier
+from harbor.verifier.verifier import (
+    RewardFileEmptyError,
+    RewardFileNotFoundError,
+    Verifier,
+)
 
 _PYTEST_SUMMARY_COUNT_RE = re.compile(
     r"(\d+)\s+(passed|failed|error|errors|xfailed|xpassed|skipped)\b"
@@ -167,9 +171,12 @@ class TB1PassRatioVerifier(Verifier):
         self._encourage_completion_reward = encourage_completion_reward
 
     async def verify(self) -> VerifierResult:
-        base_result = await super().verify()
-        base_rewards = base_result.rewards or {}
-        base_binary = float(base_rewards.get("reward", 0.0))
+        try:
+            base_result = await super().verify()
+            base_rewards = base_result.rewards or {}
+            base_binary = float(base_rewards.get("reward", 0.0))
+        except (RewardFileNotFoundError, RewardFileEmptyError):
+            base_binary = 0.0
 
         def _compute_and_persist_rewards() -> dict[str, float]:
             test_output = ""

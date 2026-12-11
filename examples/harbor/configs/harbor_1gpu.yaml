@@ -58,7 +58,7 @@ rollout:
   trial_name: ${trial_name}
   fileroot: ${cluster.fileroot}
   tokenizer_path: ${tokenizer_path}
-  max_concurrent_rollouts: 16
+  max_concurrent_rollouts: 8
   queue_size: null
   consumer_batch_size: ${train_dataset.batch_size}
   max_head_offpolicyness: 0
@@ -92,17 +92,19 @@ actor:
   disable_dropout: true
   gradient_checkpointing: true
   dtype: bfloat16
-  optimizer_dtype: bfloat16
+  optimizer_dtype: float32
   fsdp:
-    # Keep false on 80 GB GPUs; pass actor.fsdp.offload_params=true on 48 GB GPUs.
-    offload_params: false
-    per_layer_optim_step: false
+    # PyTorch FSDP2 CPU param offload + per-layer streaming FP32 AdamW keeps
+    # actor GPU memory low (~35-45 GB total alongside SGLang on 1x 80 GB GPU)
+    # without enabling torch_memory_saver (enable_offload stays false).
+    offload_params: true
+    per_layer_optim_step: true
     optim_step_prefetch_layers: 1
     memory_efficient_load: true
   mb_spec:
     max_tokens_per_mb: 20480
   optimizer:
-    type: adam_bf16
+    type: adam
     lr: 1.0e-6
     weight_decay: 0.01
     beta1: 0.9
@@ -142,6 +144,8 @@ actor:
       gpu: 1
       cpu: 4
       mem: 128
+      env_vars:
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
       cmd: python3 -m areal.infra.rpc.rpc_server
 
 sglang:
@@ -152,8 +156,8 @@ sglang:
   attention_backend: null
   # Keep SGLang context strictly above gconfig.max_tokens for multi-turn safety.
   context_length: 24576
-  # Reserve ~35% VRAM for SGLang so FSDP2 fits alongside without offloading.
-  mem_fraction_static: 0.35
+  # Reserve ~25% VRAM for SGLang so FSDP2 fits alongside cleanly even on 20k microbatches.
+  mem_fraction_static: 0.25
   enable_memory_saver: false
 
 train_dataset:

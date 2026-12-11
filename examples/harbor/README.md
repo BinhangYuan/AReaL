@@ -56,8 +56,8 @@ load_harbor_task_records / build_hf_dataset (dataset.py)
 1. A working AReaL installation (`uv sync --extra cuda`) or the official runtime image
    (`ghcr.io/areal-project/areal-runtime:dev-sglang`).
 1. Install Harbor into the same Python environment (tested with `harbor==0.27.0` and
-   `httpx==0.28.1` alongside SGLang `0.5.10` / `areal-runtime:dev-sglang` without
-   `openai`/`litellm` dependency conflicts):
+   `httpx==0.28.1` alongside SGLang `0.5.20` / `transformers==5.12.1` /
+   `areal-runtime:dev-sglang` without `openai`/`litellm` dependency conflicts):
 
 ```bash
 uv pip install -e examples/harbor
@@ -84,14 +84,18 @@ uv pip install -e examples/harbor
      into micro-batches cleanly.
    - For single-GPU runs (`harbor_1gpu.yaml`, defaulting to `Qwen/Qwen3.5-4B`),
      `enable_offload: false` is kept off and SGLang + FSDP2 share GPU 0 statically with
-     `sglang.mem_fraction_static: 0.35`, `actor.weight_update_mode: disk`,
-     `actor.optimizer_dtype: bfloat16`, `actor.optimizer.type: adam_bf16`, and
-     `rollout.max_head_offpolicyness: 0`. On 48 GB GPUs, pass
-     `actor.fsdp.offload_params=true` to reduce FSDP2 parameter VRAM.
-   - External Harbor agents strip `reasoning_content` across turns, so configs use
-     `rollout.agent.chat_template_type: hf` and
-     `rollout.agent.export_style: individual`. For `Qwen/Qwen3.5-4B`, `harbor_1gpu.yaml`
-     uses `rollout.agent.tool_call_parser: qwen3_coder` and
+     `sglang.mem_fraction_static: 0.25`, `actor.weight_update_mode: disk`, PyTorch FSDP2
+     `actor.fsdp.offload_params: true` + `actor.fsdp.per_layer_optim_step: true` (FP32
+     `adam` streamed per layer), `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on
+     the actor worker, and `rollout.max_head_offpolicyness: 0`.
+   - External Harbor agents strip `reasoning_content` across turns, so Track 1 configs
+     use `rollout.agent.chat_template_type: hf` and
+     `rollout.agent.export_style: individual`. When thinking is disabled via
+     `+rollout.agent.chat_template_kwargs.enable_thinking=false` (e.g. Track 2 with
+     `CamelHarborAgent`), `export_style=concat` and `chat_template_type=concat` pack
+     multi-turn episodes into single sequences for ~10× fewer training tokens per step.
+     For `Qwen/Qwen3.5-4B`, `harbor_1gpu.yaml` uses
+     `rollout.agent.tool_call_parser: qwen3_coder` and
      `rollout.agent.reasoning_parser: qwen3`.
 
 ## Quick Start (Track 1 Integration Suites)
@@ -208,36 +212,42 @@ python3 examples/harbor/train.py \
     harbor.manifest_parquet=/path/to/tbench-selected-tasks-easy.parquet
 ```
 
-To run Track 2 on a **single 80 GB GPU without offloading** using `Qwen/Qwen3.5-4B`
-(`batch_size=4`, `n_samples=4`):
+To run Track 2 on a **single 80 GB GPU without `torch_memory_saver`** using
+`Qwen/Qwen3.5-4B` (`batch_size=4`, `n_samples=4`, `export_style=concat` with
+non-thinking mode):
 
 ```bash
 python3 examples/harbor/train.py \
     --config examples/harbor/configs/tbench1_align_h100.yaml \
-    experiment_name=harbor-track2-tb1-qwen3-5-4b \
+    experiment_name=harbor-track2-tb1-qwen35-4b \
     harbor.dataset_source=/path/to/harbor_tb1_easy \
     harbor.manifest_parquet=/path/to/tbench-selected-tasks-easy.parquet \
     cluster.n_gpus_per_node=1 \
     enable_offload=false \
     actor.path=Qwen/Qwen3.5-4B \
     actor.weight_update_mode=disk \
-    +actor.optimizer_dtype=bfloat16 \
-    actor.optimizer.type=adam_bf16 \
-    actor.fsdp.per_layer_optim_step=false \
+    actor.fsdp.offload_params=true \
+    actor.fsdp.per_layer_optim_step=true \
+    actor.optimizer.type=adam \
     rollout.max_head_offpolicyness=0 \
+    rollout.max_concurrent_rollouts=8 \
+    harbor.max_concurrent_trials=8 \
     rollout.agent.tool_call_parser=qwen3_coder \
-    +rollout.agent.chat_template_type=hf \
+    rollout.agent.export_style=concat \
+    +rollout.agent.chat_template_type=concat \
+    +rollout.agent.chat_template_kwargs.enable_thinking=false \
     gconfig.max_tokens=20480 \
     actor.mb_spec.max_tokens_per_mb=20480 \
     harbor.agent_kwargs.max_total_tokens=19000 \
-    harbor.agent_kwargs.max_iteration=25 \
+    harbor.agent_kwargs.max_iteration=15 \
     +sglang.attention_backend=null \
     sglang.context_length=24576 \
-    sglang.mem_fraction_static=0.35 \
+    sglang.mem_fraction_static=0.25 \
     train_dataset.batch_size=4 \
     gconfig.n_samples=4 \
     total_train_steps=10 \
-    harbor.max_concurrent_trials=8
+    harbor.prebuild_images=false \
+    harbor.trial_timeout_sec=450.0
 ```
 
 Audit any run and generate `rollout_audit_summary.json`, `per_step_metrics.csv`, and
@@ -250,6 +260,26 @@ python3 examples/harbor/scripts/compare_tbench_alignment.py \
     --output-dir /tmp/areal/experiments/audits/<name> \
     --expected-min-versions 10
 ```
+
+## Validation Results (1× H100 80 GB, Unmodified `origin/main`)
+
+All suites below were validated end-to-end on 1× NVIDIA H100 PCIe 80 GB inside
+`ghcr.io/areal-project/areal-runtime:dev-sglang` (`torch==2.13.0+cu130`,
+`sglang==0.5.20`, `transformers==5.12.1`, `harbor==0.27.0`) against unmodified
+`areal-project/AReaL` `main` (`792554ff`, zero edits under `areal/`) with
+`Qwen/Qwen3.5-4B`, `enable_offload=false`, `weight_update_mode=disk`, and 0 leaked
+Docker containers after every run:
+
+| Suite        | Dataset / Harness                                                                     | Steps | Rollout Rows (Versions) | Trial Rewards | Mean Reward / Metric Highlights                                                                                              | `kl_div_dual/avg` | Peak VRAM  | Audit |
+| :----------- | :------------------------------------------------------------------------------------ | :---: | :---------------------: | :-----------: | :--------------------------------------------------------------------------------------------------------------------------- | :---------------: | :--------: | :---: |
+| **Gate 0**   | `simple-task` / `terminus-2` (smoke, `offload_params=false`)                          |   1   |        13 (`v0`)        |       4       | `reward=1.00`, `behave_imp_weight=0.9982`, disk sync `23.5s`                                                                 |     `0.0263`      | `74.46 GB` | PASS  |
+| **Track 1A** | `simple-task` / `terminus-2` (`harbor_1gpu.yaml`)                                     |   2   |      25 (`v0–v1`)       |       8       | `reward=1.00`, `behave_imp_weight=0.9925–0.9987`                                                                             |  `0.0254–0.0257`  | `44.81 GB` | PASS  |
+| **Track 1B** | `multi-reward` (`0.7*correctness + 0.3*performance`)                                  |   2   |      42 (`v0–v1`)       |       8       | Step 0 `1.00`; Step 1 `0.75*0.7 + 1.00*0.3 = 0.8250`                                                                         |  `0.0157–0.0158`  | `68.72 GB` | PASS  |
+| **Track 1C** | `terminal-bench-sample@2.0` (Harbor Registry, 10 tasks)                               |   2   |      116 (`v0–v1`)      |       8       | Step 0 `0.25`, Step 1 `0.00`; verified P1-1 reward preservation & `system_failure_reject`                                    |  `0.0105–0.0112`  | `68.04 GB` | PASS  |
+| **Track 1D** | `simple-task` / `mini-swe-agent` (Tier 2a Docker)                                     |   2   |      25 (`v0–v1`)       |       8       | `reward=1.00`; verified host-IP rewrite, `extra_allowed_hosts`, & P1-2 temp warning                                          |  `0.0285–0.0331`  | `41.39 GB` | PASS  |
+| **Track 2**  | 58 migrated TB 1.0 easy tasks (`CamelHarborAgent` + `TB1PassRatioVerifier`, `concat`) |  10   |      160 (`v0–v9`)      |      160      | Dense `pass_ratio` across 10 steps (`0.6927` at `v0`, `0.4063` at `v2`, `0.3167` at `v5`); `behave_imp_weight=0.9931–0.9999` |  `0.0014–0.0181`  | `63.73 GB` | PASS  |
+
+![Track 2 Terminal-Bench 1.0 10-step rollout reward](harbor_tbench_reward.png)
 
 ## Online Proxy Mode (Decoupled Harbor Driver)
 
@@ -295,4 +325,5 @@ pytest -v tests/test_harbor_workflow.py
 | `configs/installed_agent_docker.yaml` | Tier 2 container-installed agent (`mini-swe-agent`, `claude-code`, `codex`) config                                                 |
 | `configs/tbench1_align_h100.yaml`     | 2× H100/H200 Terminal-Bench 1.0 alignment config (`CamelHarborAgent` + `TB1PassRatioVerifier`)                                     |
 | `scripts/compare_tbench_alignment.py` | Rollout JSONL integrity auditor, per-step CSV exporter, and reward curve plotter                                                   |
+| `harbor_tbench_reward.png`            | 10-step Track 2 Terminal-Bench 1.0 rollout reward curve on 1× H100 (`Qwen/Qwen3.5-4B`)                                             |
 | `tests/test_harbor_workflow.py`       | CPU-only unit test suite (pure-Python tests run without `harbor`; full suite runs with `harbor`)                                   |

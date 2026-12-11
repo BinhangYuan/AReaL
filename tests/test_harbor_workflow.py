@@ -299,6 +299,24 @@ class TestHarborDataset(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(records), 1)
             self.assertEqual(records[0]["task_id"], "local-task")
 
+        # Non-existent local paths without '@' fail fast instead of hitting the registry.
+        with patch("examples.harbor.dataset.download_registry_tasks") as mock_download:
+            with self.assertRaises(FileNotFoundError):
+                load_harbor_task_records(
+                    "/nonexistent/local/harbor-tasks", source_type="auto"
+                )
+            mock_download.assert_not_called()
+
+        # Non-existent specs containing '@' resolve to the Harbor registry.
+        fake_records = [{"task_id": "reg-1", "task_path": "/tmp/reg-1"}]
+        with patch(
+            "examples.harbor.dataset.download_registry_tasks",
+            new=AsyncMock(return_value=fake_records),
+        ) as mock_download:
+            records = load_harbor_task_records("terminal-bench@2.0", source_type="auto")
+            self.assertEqual(records, fake_records)
+            mock_download.assert_awaited_once_with("terminal-bench@2.0", cache_dir=None)
+
     async def test_prebuild_docker_images_dedup_compose_failure_and_timeout(
         self,
     ) -> None:
@@ -402,7 +420,7 @@ class TestHarborDataset(unittest.IsolatedAsyncioTestCase):
                 [r["task_id"] for r in ordered], ["zebra", "alpha", "middle"]
             )
             self.assertEqual([r["manifest_index"] for r in ordered], [0, 1, 2])
-            self.assertEqual(ordered[0]["manifest_instruction"], "Solve zebra")
+            self.assertNotIn("manifest_instruction", ordered[0])
             self.assertEqual(ordered[0]["parser_name"], "pytest")
 
             # Missing task in manifest fails fast
@@ -783,14 +801,20 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             async def fake_create(config):
                 return FakeTrial(config)
 
-            async def run_one(i: int) -> tuple[float, dict]:
+            async def run_one(i: int) -> tuple[float, dict, dict]:
+                from examples.harbor.workflow import _EPISODE_METRICS
+
                 score = await wf.run(
                     {"task_id": f"task-{i}", "task_path": str(task_dir)},
                     base_url="http://10.0.0.1:9000",
                     api_key=f"sk-sess-{i}",
                     session_id=f"s-{i}",
                 )
-                return score, wf.get_episode_metadata()
+                return (
+                    score,
+                    wf.get_episode_metadata(),
+                    dict(_EPISODE_METRICS.get() or {}),
+                )
 
             with patch.object(
                 harbor_trial_mod.Trial, "create", side_effect=fake_create
@@ -799,10 +823,12 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
 
             self.assertLessEqual(peak_active, 3)
             self.assertEqual(sorted(seen_keys), [f"sk-sess-{i}" for i in range(8)])
-            for i, (score, meta) in enumerate(results):
+            for i, (score, meta, metrics) in enumerate(results):
                 self.assertAlmostEqual(score, float(i) / 10.0)
                 self.assertEqual(meta["harbor_task_id"], f"task-{i}")
                 self.assertIn("harbor_rewards", meta)
+                self.assertIn("harbor/semaphore_wait_sec", metrics)
+                self.assertGreaterEqual(metrics["harbor/semaphore_wait_sec"], 0.0)
 
             # keep_trial_artifacts="none" cleaned up all trial directories
             trials_base = root / "trials"
@@ -875,6 +901,81 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
 
             # keep_trial_artifacts="failed" retained failed trial directories
             self.assertGreaterEqual(len(list(trials_base.iterdir())), 3)
+
+    @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
+    async def test_verifier_rewards_preserved_on_agent_timeout_and_nonzero_exit(
+        self,
+    ) -> None:
+        from examples.harbor.workflow import _EPISODE_METRICS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task_dir = _write_minimal_task(root, "partial-ok-task")
+            trials_base = root / "trials"
+            wf = HarborAgentWorkflow(
+                harbor_config=HarborConfig(
+                    agent_name="terminus-2",
+                    environment_type="docker",
+                    keep_trial_artifacts="failed",
+                    agent_timeout_as_zero=True,
+                ),
+                trials_root=str(trials_base),
+            )
+
+            async def run_case(exc_type: str, rewards: dict[str, float | int] | None):
+                class FakeTrial:
+                    def __init__(self, config):
+                        self.config = config
+
+                    async def run(self):
+                        return _make_fake_trial_result(
+                            rewards=rewards,
+                            exception_type=exc_type,
+                            exception_message=f"{exc_type} occurred",
+                        )
+
+                async def fake_create(cfg):
+                    return FakeTrial(cfg)
+
+                with patch.object(
+                    harbor_trial_mod.Trial, "create", side_effect=fake_create
+                ):
+                    return await wf.run(
+                        {"task_id": "partial-ok-task", "task_path": str(task_dir)},
+                        base_url="http://10.0.0.1:9000",
+                        api_key="sk-sess-preserve",
+                    )
+
+            # 1. AgentTimeoutError with valid verifier rewards preserves reward
+            score = await run_case("AgentTimeoutError", {"reward": 0.75})
+            self.assertAlmostEqual(score, 0.75)
+            meta = wf.get_episode_metadata()
+            metrics = dict(_EPISODE_METRICS.get() or {})
+            self.assertEqual(meta["harbor_exception_type"], "AgentTimeoutError")
+            self.assertEqual(meta["harbor_rewards"], {"reward": 0.75})
+            self.assertEqual(metrics["harbor/error/AgentTimeoutError"], 1.0)
+            self.assertAlmostEqual(metrics["harbor/reward_final"], 0.75)
+
+            # 2. NonZeroAgentExitCodeError with valid verifier rewards preserves reward
+            score_nz = await run_case("NonZeroAgentExitCodeError", {"reward": 1.0})
+            self.assertAlmostEqual(score_nz, 1.0)
+            meta_nz = wf.get_episode_metadata()
+            metrics_nz = dict(_EPISODE_METRICS.get() or {})
+            self.assertEqual(
+                meta_nz["harbor_exception_type"], "NonZeroAgentExitCodeError"
+            )
+            self.assertEqual(metrics_nz["harbor/error/NonZeroAgentExitCodeError"], 1.0)
+            self.assertAlmostEqual(metrics_nz["harbor/reward_final"], 1.0)
+
+            # 3. NonZeroAgentExitCodeError without verifier rewards -> system failure reject
+            with self.assertRaises(HarborSystemError) as nz_ctx:
+                await run_case("NonZeroAgentExitCodeError", None)
+            self.assertEqual(
+                nz_ctx.exception.exception_type, "NonZeroAgentExitCodeError"
+            )
+            disp = wf.classify_proxy_failure(nz_ctx.exception, interaction_count=2)
+            self.assertEqual(disp, "system_failure_reject")
+            self.assertTrue(wf.should_reject_failed_sample(nz_ctx.exception, disp))
 
     @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
     async def test_cancellation_stops_trial_environment_and_cleans_up(self) -> None:
@@ -1261,8 +1362,9 @@ class TestOnlineDriver(unittest.IsolatedAsyncioTestCase):
         self.assertIn("set_reward_failed:", err2 or "")
         self.assertIn("/rl/end_session", calls2)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            task_dir = _write_minimal_task(Path(tmp), "t-key")
+        with patch(
+            "examples.harbor.online_driver.load_harbor_task_records"
+        ) as mock_load:
             args = parse_online_driver_args(
                 [
                     "--gateway-url",
@@ -1270,11 +1372,12 @@ class TestOnlineDriver(unittest.IsolatedAsyncioTestCase):
                     "--admin-key",
                     "",
                     "--dataset",
-                    str(task_dir),
+                    "/nonexistent/should-not-be-loaded",
                 ]
             )
             with self.assertRaises(ValueError):
                 await run_online_loop(args)
+            mock_load.assert_not_called()
 
 
 class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
@@ -1301,6 +1404,38 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             detect_tool_call_parse_error(
                 '<tool_call>\n{"name": "shell_exec"}\n</tool_call>'
             )
+        )
+        # Qwen3.5 / qwen3_coder XML <tool_call> detection
+        self.assertIsNone(
+            detect_tool_call_parse_error(
+                "<tool_call>\n<function=shell_exec>\n"
+                "<parameter=id>main</parameter>\n"
+                "<parameter=command>ls</parameter>\n"
+                "</function>\n</tool_call>"
+            )
+        )
+        self.assertIn(
+            "XML parse error",
+            detect_tool_call_parse_error(
+                "<tool_call>\n<function=shell_exec>\n"
+                "<parameter=id>main</parameter>\n</tool_call>"
+            )
+            or "",
+        )
+        self.assertIn(
+            "XML parse error",
+            detect_tool_call_parse_error(
+                "<tool_call>\n<function=shell_exec>\n"
+                "<parameter=id>main\n</function>\n</tool_call>"
+            )
+            or "",
+        )
+        self.assertIn(
+            "unmatched",
+            detect_tool_call_parse_error(
+                "<tool_call>\n<function=shell_exec>\n<parameter=id>main</parameter>"
+            )
+            or "",
         )
 
         requests_seen: list[tuple[str, str, dict]] = []
@@ -1518,6 +1653,23 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(v_result.rewards["all_passed"], 0.0)
             self.assertTrue(reward_json_path.is_file())
 
+            # 3b. Missing/empty reward.txt still computes pass_ratio from test stdout
+            from harbor.verifier.verifier import (
+                RewardFileEmptyError,
+                RewardFileNotFoundError,
+            )
+
+            for err_cls in (RewardFileNotFoundError, RewardFileEmptyError):
+
+                async def fake_super_missing(self_arg, _err_cls=err_cls):
+                    raise _err_cls("no reward.txt written")
+
+                with patch.object(Verifier, "verify", fake_super_missing):
+                    fallback_res = await verifier.verify()
+                self.assertAlmostEqual(fallback_res.rewards["reward"], 0.5)
+                self.assertAlmostEqual(fallback_res.rewards["pass_ratio"], 0.5)
+                self.assertAlmostEqual(fallback_res.rewards["binary_reward"], 0.0)
+
             # 4. HarborAgentWorkflow wires custom CamelHarborAgent + TB1PassRatioVerifier
             task_dir = _write_minimal_task(root, "tb1-task")
             wf = HarborAgentWorkflow(
@@ -1639,15 +1791,15 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(c1["rollout"]["agent"]["tool_call_parser"], "qwen3_coder")
         self.assertEqual(c1["rollout"]["agent"]["reasoning_parser"], "qwen3")
         self.assertEqual(c1["actor"]["weight_update_mode"], "disk")
-        self.assertFalse(c1["actor"]["fsdp"]["offload_params"])
+        self.assertTrue(c1["actor"]["fsdp"]["offload_params"])
         self.assertEqual(c1["rollout"]["max_head_offpolicyness"], 0)
         self.assertGreater(c1["sglang"]["context_length"], c1["gconfig"]["max_tokens"])
-        self.assertLessEqual(c1["sglang"]["mem_fraction_static"], 0.45)
+        self.assertLessEqual(c1["sglang"]["mem_fraction_static"], 0.35)
         self.assertFalse(c1["sglang"]["enable_memory_saver"])
         self.assertNotIn("enable_weights_cpu_backup", c1["sglang"])
-        self.assertFalse(c1["actor"]["fsdp"]["per_layer_optim_step"])
-        self.assertEqual(c1["actor"]["optimizer_dtype"], "bfloat16")
-        self.assertEqual(c1["actor"]["optimizer"]["type"], "adam_bf16")
+        self.assertTrue(c1["actor"]["fsdp"]["per_layer_optim_step"])
+        self.assertEqual(c1["actor"]["optimizer_dtype"], "float32")
+        self.assertEqual(c1["actor"]["optimizer"]["type"], "adam")
         self.assertTrue(c1["actor"]["fsdp"]["memory_efficient_load"])
         self.assertTrue(c1["rollout"]["dump_to_file"])
         self.assertEqual(c1["harbor"]["keep_trial_artifacts"], "failed")
@@ -1704,6 +1856,14 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 cfg["stats_logger"]["wandb"]["mode"], "disabled", ypath.name
             )
+            max_conc_rollouts = cfg["rollout"]["max_concurrent_rollouts"]
+            max_conc_trials = cfg["harbor"]["max_concurrent_trials"]
+            self.assertLessEqual(
+                max_conc_rollouts,
+                max_conc_trials,
+                f"{ypath.name}: rollout.max_concurrent_rollouts ({max_conc_rollouts}) "
+                f"> harbor.max_concurrent_trials ({max_conc_trials})",
+            )
 
     @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
     def test_validate_harbor_runtime_config_and_unique_trial_names(self) -> None:
@@ -1732,6 +1892,22 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
                     proxy_public_base_url="",
                 )
             )
+
+        # Temperature parity startup warning: silent for terminus-2, warns for Tier 2 agents
+        with patch("examples.harbor.workflow.logger.warning") as mock_warn:
+            validate_harbor_runtime_config(
+                HarborConfig(agent_name="terminus-2", environment_type="docker"),
+                sampling_temperature=1.0,
+            )
+            mock_warn.assert_not_called()
+
+        with patch("examples.harbor.workflow.logger.warning") as mock_warn:
+            validate_harbor_runtime_config(
+                HarborConfig(agent_name="mini-swe-agent", environment_type="docker"),
+                sampling_temperature=1.0,
+            )
+            mock_warn.assert_called_once()
+            self.assertIn("temperature", mock_warn.call_args.args[0])
 
         # Identical session_id prefixes yield distinct trial_names
         with tempfile.TemporaryDirectory() as tmp:
@@ -2037,6 +2213,32 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, 4)
         self.assertEqual(ctx.n_input_tokens, 1800)
         self.assertEqual(ctx.n_output_tokens, 150)
+
+        # Non-context HTTP 400 mentioning bare "exceeds" must raise rather than break.
+        def bad_param_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                400,
+                text="Invalid parameter: temperature exceeds allowed maximum 2.0.",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp) / "agent_bad_400"
+            logs_dir.mkdir()
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(bad_param_handler)
+            ) as client:
+                agent = CamelHarborAgent(
+                    logs_dir=logs_dir,
+                    model_name="openai/default",
+                    extra_env={
+                        "OPENAI_BASE_URL": "http://127.0.0.1:9999/v1",
+                        "OPENAI_API_KEY": "sk-test",
+                    },
+                    http_client=client,
+                )
+                ctx2 = SimpleNamespace(n_input_tokens=0, n_output_tokens=0)
+                with self.assertRaises(httpx.HTTPStatusError):
+                    await agent.run("Do task", DummyEnv(), ctx2)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

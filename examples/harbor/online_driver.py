@@ -172,6 +172,12 @@ async def run_online_episode(
 
 
 async def run_online_loop(args: argparse.Namespace) -> None:
+    if not args.admin_key:
+        raise ValueError(
+            "An admin API key is required for online proxy mode. Pass --admin-key "
+            "or set AREAL_ADMIN_API_KEY to match rollout.agent.admin_api_key."
+        )
+
     records = load_harbor_task_records(
         args.dataset,
         source_type=args.source_type,
@@ -191,12 +197,6 @@ async def run_online_loop(args: argparse.Namespace) -> None:
     )
     workflow = HarborAgentWorkflow(harbor_config=harbor_cfg)
     semaphore = asyncio.Semaphore(args.concurrency)
-
-    if not args.admin_key:
-        raise ValueError(
-            "An admin API key is required for online proxy mode. Pass --admin-key "
-            "or set AREAL_ADMIN_API_KEY to match rollout.agent.admin_api_key."
-        )
 
     async with AReaLOnlineGatewayClient(args.gateway_url, args.admin_key) as gateway:
         health = await gateway.health_check()

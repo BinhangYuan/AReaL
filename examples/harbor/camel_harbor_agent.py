@@ -72,7 +72,16 @@ except ImportError:
     _CAPABILITIES = None
 
 
-_TOOL_CALL_RE = re.compile(r"<tool_call>\n(.*?)\n</tool_call>", re.DOTALL)
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_XML_FUNCTION_RE = re.compile(
+    r"\A<function=([^>\s]+)>\s*(.*?)\s*</function>\Z",
+    re.DOTALL,
+)
+_XML_PARAM_OPEN_RE = re.compile(r"<parameter=([^>\s]+)>")
+_XML_PARAM_PAIR_RE = re.compile(
+    r"<parameter=([^>\s]+)>(.*?)</parameter>",
+    re.DOTALL,
+)
 _SESSION_DIR = "/tmp/.camel_harbor_sessions"
 _SAFE_SESSION_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -221,13 +230,45 @@ def _safe_session_id(session_id: str) -> str:
 
 
 def detect_tool_call_parse_error(content: str) -> str | None:
-    """Detect malformed ``<tool_call>`` JSON blocks matching ``ChatAgentTrace``."""
-    if not content or "<tool_call>\n" not in content:
+    """Detect malformed JSON or XML ``<tool_call>`` blocks matching ``ChatAgentTrace``."""
+    if not content or "<tool_call>" not in content:
         return None
+    if content.count("<tool_call>") != content.count("</tool_call>"):
+        return (
+            "Malformed <tool_call> block: unmatched <tool_call> / </tool_call> tags. "
+            "Please emit a complete, well-formed <tool_call> block adhering strictly "
+            "to the tool schema."
+        )
     matches = _TOOL_CALL_RE.findall(content)
     for raw in matches:
+        stripped = raw.strip()
+        if (
+            stripped.startswith("<function")
+            or "<function=" in stripped
+            or "<parameter=" in stripped
+        ):
+            fn_match = _XML_FUNCTION_RE.match(stripped)
+            if fn_match is None:
+                return (
+                    "XML parse error in <tool_call> block: expected "
+                    "<function=NAME>...</function>. "
+                    "Please emit a valid <tool_call> block adhering strictly "
+                    "to the tool schema."
+                )
+            fn_body = fn_match.group(2)
+            open_count = len(_XML_PARAM_OPEN_RE.findall(fn_body))
+            close_count = fn_body.count("</parameter>")
+            pair_count = len(_XML_PARAM_PAIR_RE.findall(fn_body))
+            if open_count != close_count or open_count != pair_count:
+                return (
+                    "XML parse error in <tool_call> block: unmatched "
+                    "<parameter=NAME>...</parameter> tags. "
+                    "Please emit a valid <tool_call> block adhering strictly "
+                    "to the tool schema."
+                )
+            continue
         try:
-            json.loads(raw.strip())
+            json.loads(stripped)
         except json.JSONDecodeError as exc:
             return (
                 f"JSON parse error in <tool_call> block: {exc}. "
@@ -507,8 +548,10 @@ class CamelHarborAgent(BaseAgent):
                             "context_length",
                             "context length",
                             "maximum context",
-                            "exceeds",
+                            "max_model_len",
                             "too many tokens",
+                            "token limit",
+                            "prompt is too long",
                         )
                     ):
                         break

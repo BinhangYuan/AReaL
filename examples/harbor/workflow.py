@@ -23,6 +23,7 @@ import re
 import shutil
 import socket
 import tempfile
+import time
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
@@ -88,6 +89,11 @@ SYSTEM_FAILURE_EXCEPTION_TYPES: frozenset[str] = frozenset(
         "AgentAuthenticationError",
         "ModelNotFoundError",
         "HealthcheckError",
+        # Fallback when verifier rewards are missing: Harbor runs the verifier
+        # after NonZeroAgentExitCodeError and run() preserves those rewards
+        # whenever present; without verifier rewards a non-zero agent CLI exit
+        # is treated as a harness/system failure rather than reward 0.0.
+        "NonZeroAgentExitCodeError",
     }
 )
 
@@ -312,7 +318,11 @@ def is_installed_agent_class(
     return issubclass(agent_cls, BaseInstalledAgent), agent_cls
 
 
-def validate_harbor_runtime_config(harbor_cfg: HarborConfig) -> None:
+def validate_harbor_runtime_config(
+    harbor_cfg: HarborConfig,
+    *,
+    sampling_temperature: float | None = None,
+) -> None:
     """Validate Harbor environment, agent, and Tier 2 proxy networking up front.
 
     Running this once before ``PPOTrainer`` startup prevents invalid configs
@@ -331,7 +341,7 @@ def validate_harbor_runtime_config(harbor_cfg: HarborConfig) -> None:
             f"Expected one of {valid}."
         ) from exc
 
-    installed_agent, _ = is_installed_agent_class(
+    installed_agent, agent_cls = is_installed_agent_class(
         harbor_cfg.agent_name,
         harbor_cfg.agent_import_path,
     )
@@ -347,6 +357,27 @@ def validate_harbor_runtime_config(harbor_cfg: HarborConfig) -> None:
             "a private/loopback AReaL ProxyRolloutServer. Set "
             "harbor.proxy_public_base_url to an externally reachable proxy URL, "
             "or switch to a host-side agent such as 'terminus-2'."
+        )
+
+    options_model = getattr(agent_cls, "options_model", None)
+    options_fields = (
+        set(options_model.model_fields.keys())
+        if options_model is not None and hasattr(options_model, "model_fields")
+        else set()
+    )
+    if "temperature" not in options_fields:
+        agent_label = harbor_cfg.agent_import_path or harbor_cfg.agent_name
+        temp_hint = (
+            f" (configured actor.temperature={sampling_temperature})"
+            if sampling_temperature is not None
+            else ""
+        )
+        logger.warning(
+            "Harbor agent %r options_model does not declare a 'temperature' field; "
+            "AReaL cannot forward sampling temperature automatically%s, so rollout "
+            "sampling temperature may differ from actor.temperature.",
+            agent_label,
+            temp_hint,
         )
 
 
@@ -799,7 +830,10 @@ class HarborAgentWorkflow:
             )
             metadata["harbor_trial_name"] = trial_config.trial_name
 
+            sem_wait_start = time.monotonic()
             async with self._get_semaphore():
+                sem_wait_sec = max(0.0, time.monotonic() - sem_wait_start)
+                _EPISODE_METRICS.set({"harbor/semaphore_wait_sec": sem_wait_sec})
                 trial = await Trial.create(trial_config)
                 try:
                     result = await asyncio.wait_for(
@@ -810,6 +844,12 @@ class HarborAgentWorkflow:
                     failed = True
                     await self._safe_stop_trial(trial)
                     metadata["harbor_exception_type"] = "TrialWallClockTimeout"
+                    _EPISODE_METRICS.set(
+                        {
+                            "harbor/semaphore_wait_sec": sem_wait_sec,
+                            "harbor/error/TrialWallClockTimeout": 1.0,
+                        }
+                    )
                     # Wall-clock timeout spans sandbox build, setup, agent, and
                     # verifier execution; reject as a system failure rather than
                     # penalizing the policy with reward 0.0 (Harbor's own
@@ -821,17 +861,56 @@ class HarborAgentWorkflow:
                     ) from exc
 
             episode_metrics = self._extract_timing_metrics(result)
+            episode_metrics["harbor/semaphore_wait_sec"] = sem_wait_sec
 
-            # Inspect exceptions recorded by Harbor's Trial lifecycle.
             exc_info = getattr(result, "exception_info", None)
+            exc_type: str | None = None
+            exc_msg = ""
             if exc_info is not None:
-                failed = True
                 exc_type = str(getattr(exc_info, "exception_type", "UnknownError"))
                 exc_msg = str(getattr(exc_info, "exception_message", ""))
                 metadata["harbor_exception_type"] = exc_type
                 episode_metrics[f"harbor/error/{exc_type}"] = 1.0
-                _EPISODE_METRICS.set(episode_metrics)
+            _EPISODE_METRICS.set(episode_metrics)
 
+            # Check verifier rewards before exception_info: Harbor's single_step.py
+            # catches AgentTimeoutError / NonZeroAgentExitCodeError, records
+            # exception_info, and still runs the verifier. Preserve valid verifier
+            # rewards whenever present and extractable.
+            verifier_result = getattr(result, "verifier_result", None)
+            rewards = (
+                getattr(verifier_result, "rewards", None)
+                if verifier_result is not None
+                else None
+            )
+            if rewards:
+                score = extract_reward(
+                    rewards,
+                    reward_key=self.harbor_config.reward_key,
+                    reward_weights=self.harbor_config.reward_weights or None,
+                )
+                if exc_info is not None:
+                    failed = True
+                    logger.info(
+                        "Harbor trial %s recorded %s but verifier produced rewards; "
+                        "preserving verifier score %.4f.",
+                        trial_config.trial_name,
+                        exc_type,
+                        score,
+                    )
+                metadata["harbor_rewards"] = {
+                    str(k): float(v) for k, v in rewards.items()
+                }
+                for key, val in rewards.items():
+                    episode_metrics[f"harbor/reward/{key}"] = float(val)
+                episode_metrics["harbor/reward_final"] = float(score)
+                _EPISODE_METRICS.set(episode_metrics)
+                return score
+
+            # No verifier rewards: fall back to Harbor's exception classification.
+            if exc_info is not None:
+                failed = True
+                assert exc_type is not None
                 category = _classify_harbor_exception_type(
                     exc_type,
                     agent_timeout_as_zero=self.harbor_config.agent_timeout_as_zero,
@@ -848,28 +927,11 @@ class HarborAgentWorkflow:
                     exception_type=exc_type,
                 )
 
-            verifier_result = getattr(result, "verifier_result", None)
-            rewards = (
-                getattr(verifier_result, "rewards", None)
-                if verifier_result is not None
-                else None
-            )
-            score = extract_reward(
+            return extract_reward(
                 rewards,
                 reward_key=self.harbor_config.reward_key,
                 reward_weights=self.harbor_config.reward_weights or None,
             )
-
-            if rewards:
-                metadata["harbor_rewards"] = {
-                    str(k): float(v) for k, v in rewards.items()
-                }
-                for key, val in rewards.items():
-                    episode_metrics[f"harbor/reward/{key}"] = float(val)
-
-            episode_metrics["harbor/reward_final"] = float(score)
-            _EPISODE_METRICS.set(episode_metrics)
-            return score
 
         except asyncio.CancelledError:
             failed = True

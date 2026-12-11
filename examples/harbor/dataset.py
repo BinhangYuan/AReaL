@@ -169,10 +169,10 @@ def load_manifest_ordered_tasks(
 ) -> list[dict[str, Any]]:
     """Load Harbor task records in the exact row order of an external manifest.
 
-    Preserving exact row order and dataset length guarantees that PyTorch's
-    ``DistributedSampler`` (used by AReaL's ``create_dataloader``) generates the
-    identical prompt shuffle permutation across epochs as the reference
-    ``examples/terminal_bench`` pipeline.
+    Preserving exact row order and dataset length aligns the dataset indexing
+    used by PyTorch's ``DistributedSampler`` (via AReaL's ``create_dataloader``)
+    with the reference ``examples/terminal_bench`` pipeline when run with
+    matching seed, batch size, and parallelism settings.
     """
     manifest = Path(manifest_path).expanduser().resolve()
     if not manifest.is_file():
@@ -208,8 +208,6 @@ def load_manifest_ordered_tasks(
         record = dict(base)
         record["task_id"] = key
         record["manifest_index"] = idx
-        if row.get("instruction"):
-            record["manifest_instruction"] = str(row["instruction"])
         if row.get("parser_name"):
             record["parser_name"] = str(row["parser_name"])
         ordered.append(record)
@@ -235,7 +233,16 @@ def load_harbor_task_records(
 
     resolved_type = source_type
     if resolved_type == "auto":
-        resolved_type = "local" if Path(source).expanduser().exists() else "registry"
+        if Path(source).expanduser().exists():
+            resolved_type = "local"
+        elif "@" in source:
+            resolved_type = "registry"
+        else:
+            raise FileNotFoundError(
+                f"Local Harbor task path does not exist: {Path(source).expanduser()}. "
+                "Provide an existing local directory, a Harbor registry spec containing "
+                "'@' (e.g. 'terminal-bench@2.0'), or set source_type='registry'."
+            )
 
     if resolved_type == "local":
         return discover_local_tasks(source)
