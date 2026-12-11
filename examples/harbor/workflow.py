@@ -1,0 +1,940 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Harbor agent workflow for AReaL's OpenAI/Anthropic proxy rollout stack.
+
+Runs standard Harbor ``Trial`` instances inside AReaL's ``OpenAIProxyWorkflow``
+so that the exact Harbor agent harness, sandbox environment, skills, MCP
+servers, and verifier used during evaluation are preserved 1:1 during RL
+post-training.
+
+Per-rollout ``base_url`` and session-scoped ``api_key`` are injected solely via
+Harbor's ``AgentConfig`` (never by mutating process-wide ``os.environ``), so
+high-concurrency inline rollouts stay strictly isolated across proxy sessions.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import dataclasses
+import functools
+import logging as stdlib_logging
+import math
+import re
+import shutil
+import socket
+import tempfile
+import uuid
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlparse, urlunparse
+
+from examples.harbor.config import HarborConfig
+
+try:
+    from areal.utils import logging as areal_logging
+
+    logger = areal_logging.getLogger("HarborWorkflow")
+except Exception:
+    logger = stdlib_logging.getLogger("HarborWorkflow")
+
+AgentFailureDisposition = Literal[
+    "model_failure_zero",
+    "system_failure_reject",
+    "unknown_failure_reject",
+]
+
+# Harbor environments that run containers on the local rollout host and can
+# therefore reach the colocated AReaL ProxyRolloutServer over the host network.
+LOCAL_CONTAINER_ENVIRONMENTS: frozenset[str] = frozenset(
+    {"docker", "podman", "apple-container"}
+)
+
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+
+# Harbor exception type names classified as trainable model failures (reward 0.0)
+# rather than infrastructure/harness faults.
+MODEL_FAILURE_EXCEPTION_TYPES: frozenset[str] = frozenset(
+    {
+        "ContextWindowExceededError",
+        "ContextLengthExceededError",
+        "OutputTokenExceededError",
+        "OutputLengthExceededError",
+        "AgentSafetyRefusalError",
+    }
+)
+
+# Harbor exception type names classified as infrastructure/system failures that
+# should be rejected (returning None to GroupedRolloutWorkflow) rather than
+# polluting policy-gradient advantages with reward 0.0.
+SYSTEM_FAILURE_EXCEPTION_TYPES: frozenset[str] = frozenset(
+    {
+        "EnvironmentStartTimeoutError",
+        "SandboxBuildFailedError",
+        "AgentSetupTimeoutError",
+        "VerifierTimeoutError",
+        "RewardFileNotFoundError",
+        "RewardFileEmptyError",
+        "VerifierOutputParseError",
+        "AddTestsDirError",
+        "DownloadVerifierDirError",
+        "NetworkConnectionError",
+        "ApiInternalServerError",
+        "ApiOverloadedError",
+        "ApiConnectionClosedError",
+        "ApiResponseStalledError",
+        "ApiRateLimitError",
+        "ApiUsageLimitError",
+        "AgentAuthenticationError",
+        "ModelNotFoundError",
+        "HealthcheckError",
+    }
+)
+
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+_EPISODE_METADATA: contextvars.ContextVar[dict[str, Any] | None] = (
+    contextvars.ContextVar("harbor_episode_metadata", default=None)
+)
+_EPISODE_METRICS: contextvars.ContextVar[dict[str, float] | None] = (
+    contextvars.ContextVar("harbor_episode_metrics", default=None)
+)
+
+
+class HarborModelFailureError(RuntimeError):
+    """Trainable model failure detected during a Harbor trial (maps to reward 0.0)."""
+
+    def __init__(self, message: str, *, exception_type: str = "") -> None:
+        super().__init__(message)
+        self.exception_type = exception_type
+
+
+class HarborSystemError(RuntimeError):
+    """Infrastructure/harness failure during a Harbor trial (reject rollout)."""
+
+    def __init__(self, message: str, *, exception_type: str = "") -> None:
+        super().__init__(message)
+        self.exception_type = exception_type
+
+
+def _sanitize_name(value: str, max_len: int = 48) -> str:
+    cleaned = _SAFE_NAME_RE.sub("-", value).strip("-.")
+    return (cleaned or "task")[:max_len]
+
+
+@functools.lru_cache(maxsize=1)
+def _resolve_host_ip_for_container() -> str:
+    """Resolve a non-loopback host IP reachable from local Docker/Podman containers."""
+    try:
+        from areal.utils.network import gethostip
+
+        ip = gethostip()
+        if ip and ip not in LOOPBACK_HOSTS:
+            return ip
+    except Exception:
+        pass
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            ip = sock.getsockname()[0]
+            if ip and ip not in LOOPBACK_HOSTS:
+                return ip
+    except OSError:
+        pass
+
+    return "host.docker.internal"
+
+
+def resolve_api_format(
+    agent_name: str | None,
+    configured_format: str = "auto",
+) -> str:
+    """Return the Harbor ``ModelApiFormat`` string value for an agent."""
+    if configured_format and configured_format != "auto":
+        return configured_format
+
+    normalized = (agent_name or "").strip().lower()
+    if normalized == "claude-code":
+        return "anthropic_messages"
+    if normalized == "codex":
+        return "openai_responses"
+    return "openai_chat_completions"
+
+
+def resolve_model_name(configured_model: str, api_format: str) -> str:
+    """Resolve the default model slug for Harbor when no explicit model is set."""
+    if configured_model:
+        return configured_model
+    if api_format == "anthropic_messages":
+        return "anthropic/default"
+    return "openai/default"
+
+
+def resolve_api_key_env_name(api_format: str) -> str:
+    """Return the environment variable name carrying the session proxy key."""
+    if api_format == "anthropic_messages":
+        return "ANTHROPIC_API_KEY"
+    return "OPENAI_API_KEY"
+
+
+def _normalize_url_path_for_protocol(url: str, api_format: str) -> str:
+    """Align ``/v1`` suffix between AReaL's ProxyRolloutServer and client SDKs.
+
+    - OpenAI Chat Completions & Responses clients expect ``.../v1`` and append
+      ``/chat/completions`` or ``/responses``.
+    - Anthropic Messages clients (e.g. Claude Code / Anthropic SDK) append
+      ``/v1/messages`` themselves, so a trailing ``/v1`` must be stripped.
+    """
+    parsed = urlparse(url)
+    path = parsed.path.rstrip("/")
+
+    if api_format == "anthropic_messages":
+        if path.endswith("/v1"):
+            path = path[:-3]
+    else:
+        if not path.endswith("/v1"):
+            path = f"{path}/v1"
+
+    return urlunparse(parsed._replace(path=path))
+
+
+def resolve_proxy_endpoint(
+    *,
+    base_url: str,
+    api_format: str,
+    environment_type: str,
+    installed_agent: bool,
+    agent_name: str = "",
+    proxy_public_base_url: str = "",
+    container_proxy_host: str = "",
+) -> tuple[str, str]:
+    """Resolve the proxy ``base_url`` and allowlist host for a Harbor trial.
+
+    Returns
+    -------
+    tuple[str, str]
+        ``(resolved_base_url, allowlist_host)`` ready for ``AgentConfig``.
+    """
+    if not base_url:
+        raise ValueError("base_url must not be empty.")
+
+    target_url = base_url
+    env_type = environment_type.strip().lower()
+
+    if installed_agent:
+        if proxy_public_base_url:
+            target_url = proxy_public_base_url
+        elif env_type not in LOCAL_CONTAINER_ENVIRONMENTS:
+            raise HarborSystemError(
+                f"Container-installed Harbor agent {agent_name!r} runs inside "
+                f"remote environment {environment_type!r} and cannot directly "
+                f"reach worker-local proxy {base_url!r}. Either use a host-side "
+                "BaseAgent (e.g. 'terminus-2') or set "
+                "harbor.proxy_public_base_url to an externally reachable proxy.",
+                exception_type="UnsupportedInstalledAgentNetworking",
+            )
+        else:
+            parsed = urlparse(target_url)
+            host = (parsed.hostname or "").lower()
+            if host in LOOPBACK_HOSTS:
+                replacement_host = (
+                    container_proxy_host or _resolve_host_ip_for_container()
+                )
+                netloc = (
+                    f"{replacement_host}:{parsed.port}"
+                    if parsed.port is not None
+                    else replacement_host
+                )
+                target_url = urlunparse(parsed._replace(netloc=netloc))
+
+    normalized_url = _normalize_url_path_for_protocol(target_url, api_format)
+    allowlist_host = urlparse(normalized_url).hostname or ""
+    return normalized_url, allowlist_host
+
+
+def extract_reward(
+    rewards: Mapping[str, float | int] | None,
+    *,
+    reward_key: str = "reward",
+    reward_weights: Mapping[str, float] | None = None,
+) -> float:
+    """Extract a finite scalar reward from Harbor's ``VerifierResult.rewards``."""
+    if not rewards:
+        raise HarborSystemError(
+            "Harbor verifier produced no rewards.",
+            exception_type="EmptyVerifierRewards",
+        )
+
+    if reward_weights:
+        score = 0.0
+        for key, weight in reward_weights.items():
+            if key not in rewards:
+                raise HarborSystemError(
+                    f"Configured reward weight key {key!r} missing from verifier "
+                    f"rewards {sorted(rewards)}.",
+                    exception_type="MissingRewardKey",
+                )
+            score += float(weight) * float(rewards[key])
+    elif reward_key in rewards:
+        score = float(rewards[reward_key])
+    elif len(rewards) == 1:
+        score = float(next(iter(rewards.values())))
+    else:
+        raise HarborSystemError(
+            f"Reward key {reward_key!r} not found in multi-key verifier rewards "
+            f"{sorted(rewards)}. Set harbor.reward_key or harbor.reward_weights.",
+            exception_type="MissingRewardKey",
+        )
+
+    if not math.isfinite(score):
+        raise HarborSystemError(
+            f"Harbor verifier produced non-finite reward: {score!r}.",
+            exception_type="NonFiniteReward",
+        )
+    return score
+
+
+def is_installed_agent_class(
+    agent_name: str | None,
+    agent_import_path: str | None = None,
+) -> tuple[bool, type[Any] | None]:
+    """Return ``(is_installed, agent_cls)`` for a Harbor agent specification."""
+    from harbor.agents.factory import AgentFactory
+    from harbor.agents.installed.base import BaseInstalledAgent
+    from harbor.models.trial.config import AgentConfig
+
+    cfg = AgentConfig(
+        name=None if agent_import_path else agent_name,
+        import_path=agent_import_path,
+    )
+    agent_cls = AgentFactory.get_agent_class_from_config(cfg)
+    return issubclass(agent_cls, BaseInstalledAgent), agent_cls
+
+
+def validate_harbor_runtime_config(harbor_cfg: HarborConfig) -> None:
+    """Validate Harbor environment, agent, and Tier 2 proxy networking up front.
+
+    Running this once before ``PPOTrainer`` startup prevents invalid configs
+    (unknown ``environment_type``, unknown ``agent_name``, or Tier 2 installed
+    agents on remote sandboxes without ``proxy_public_base_url``) from turning
+    into silent per-trial ``system_failure_reject`` stalls.
+    """
+    from harbor.models.environment_type import EnvironmentType
+
+    try:
+        EnvironmentType(harbor_cfg.environment_type)
+    except ValueError as exc:
+        valid = [e.value for e in EnvironmentType]
+        raise ValueError(
+            f"Unsupported harbor.environment_type {harbor_cfg.environment_type!r}. "
+            f"Expected one of {valid}."
+        ) from exc
+
+    installed_agent, _ = is_installed_agent_class(
+        harbor_cfg.agent_name,
+        harbor_cfg.agent_import_path,
+    )
+    env_norm = harbor_cfg.environment_type.strip().lower()
+    if (
+        installed_agent
+        and env_norm not in LOCAL_CONTAINER_ENVIRONMENTS
+        and not harbor_cfg.proxy_public_base_url
+    ):
+        raise ValueError(
+            f"Harbor agent {harbor_cfg.agent_name!r} runs inside the remote "
+            f"{harbor_cfg.environment_type!r} sandbox (Tier 2b) and cannot reach "
+            "a private/loopback AReaL ProxyRolloutServer. Set "
+            "harbor.proxy_public_base_url to an externally reachable proxy URL, "
+            "or switch to a host-side agent such as 'terminus-2'."
+        )
+
+
+def _load_model_api_format_enum() -> type[Any] | None:
+    """Import ``harbor.models.model_api_format.ModelApiFormat`` when available.
+
+    Harbor 0.24.x predates the unified ``ModelApiFormat`` enum and
+    ``AgentConfig.{base_url, model_api_key_name, model_api_format}`` fields.
+    """
+    try:
+        from harbor.models.model_api_format import ModelApiFormat
+
+        return ModelApiFormat
+    except ImportError:
+        return None
+
+
+def _build_agent_connection_fields(
+    *,
+    agent_config_cls: type[Any],
+    agent_cls: type[Any] | None,
+    base_kwargs: Mapping[str, Any],
+    base_env: Mapping[str, str],
+    resolved_base_url: str,
+    api_format: str,
+    key_env_name: str,
+    api_key: str,
+    skip_model_parsing: bool,
+    model_api_format_cls: type[Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
+    """Build Harbor version-aware connection fields for ``AgentConfig``.
+
+    Supports both:
+    - Harbor ``main`` (``AgentConfig.base_url`` / ``model_api_format`` /
+      ``model_api_key_name`` / ``skip_model_parsing``).
+    - Harbor ``0.24.x`` (injects per-session base URL and API key through
+      ``AgentConfig.env`` and, when supported by the agent's ``options_model``,
+      through explicit kwargs such as ``api_base`` and ``llm_kwargs["api_key"]``
+      so concurrent inline rollouts never share process-wide ``os.environ``).
+    """
+    agent_config_fields = set(getattr(agent_config_cls, "model_fields", {}).keys())
+    options_model = getattr(agent_cls, "options_model", None)
+    options_fields = (
+        set(options_model.model_fields.keys())
+        if options_model is not None and hasattr(options_model, "model_fields")
+        else set()
+    )
+
+    extra_config_fields: dict[str, Any] = {}
+    agent_env = {**base_env, key_env_name: api_key}
+    agent_kwargs = dict(base_kwargs)
+
+    if "base_url" in agent_config_fields:
+        extra_config_fields["base_url"] = resolved_base_url
+        if "model_api_key_name" in agent_config_fields:
+            extra_config_fields["model_api_key_name"] = key_env_name
+        if "model_api_format" in agent_config_fields:
+            extra_config_fields["model_api_format"] = (
+                model_api_format_cls(api_format)
+                if model_api_format_cls is not None
+                else api_format
+            )
+        if "skip_model_parsing" in agent_config_fields:
+            extra_config_fields["skip_model_parsing"] = skip_model_parsing
+    else:
+        # Harbor 0.24.x compatibility path: deliver endpoint & key via scoped
+        # AgentConfig.env plus explicit agent options where supported.
+        if api_format == "anthropic_messages":
+            agent_env["ANTHROPIC_BASE_URL"] = resolved_base_url
+        else:
+            agent_env["OPENAI_BASE_URL"] = resolved_base_url
+            agent_env["OPENAI_API_BASE"] = resolved_base_url
+
+        if "api_base" in options_fields and "api_base" not in agent_kwargs:
+            agent_kwargs["api_base"] = resolved_base_url
+        if "llm_kwargs" in options_fields:
+            existing_llm_kwargs = dict(agent_kwargs.get("llm_kwargs") or {})
+            existing_llm_kwargs["api_key"] = api_key
+            agent_kwargs["llm_kwargs"] = existing_llm_kwargs
+        if (
+            api_format == "openai_responses"
+            and "use_responses_api" in options_fields
+            and "use_responses_api" not in agent_kwargs
+        ):
+            agent_kwargs["use_responses_api"] = True
+
+    return extra_config_fields, agent_env, agent_kwargs
+
+
+def _filter_agent_kwargs(
+    agent_cls: type[Any] | None,
+    base_kwargs: dict[str, Any],
+    *,
+    gen_args: Mapping[str, Any],
+    agent_name: str,
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    """Merge safe defaults (e.g. temperature, linear history, task_name) without unknown kwargs."""
+    merged = dict(base_kwargs)
+    options_model = getattr(agent_cls, "options_model", None)
+    model_fields: set[str] = set()
+    if options_model is not None and hasattr(options_model, "model_fields"):
+        model_fields = set(options_model.model_fields.keys())
+
+    # Disable context summarization by default for Terminus2 so multi-turn
+    # prompt prefixes remain strictly monotonic for AReaL's concat export.
+    if (
+        agent_name.strip().lower() == "terminus-2"
+        and "enable_summarize" not in merged
+        and (not model_fields or "enable_summarize" in model_fields)
+    ):
+        merged["enable_summarize"] = False
+
+    # Forward sampling temperature only if the Harbor agent's options schema accepts it.
+    if (
+        "temperature" in gen_args
+        and gen_args["temperature"] is not None
+        and "temperature" not in merged
+        and "temperature" in model_fields
+    ):
+        merged["temperature"] = float(gen_args["temperature"])
+
+    # Forward per-turn max_completion_tokens for agents that do not expose
+    # max_tokens_per_turn (e.g. Terminus2 via llm_kwargs["max_tokens"], or
+    # MiniSweAgent via options.max_tokens).
+    if (
+        "max_completion_tokens" in gen_args
+        and gen_args["max_completion_tokens"] is not None
+        and "max_tokens_per_turn" not in model_fields
+    ):
+        max_comp = int(gen_args["max_completion_tokens"])
+        if "max_tokens" in model_fields and "max_tokens" not in merged:
+            merged["max_tokens"] = max_comp
+        elif "llm_kwargs" in model_fields:
+            existing_llm_kwargs = dict(merged.get("llm_kwargs") or {})
+            if (
+                "max_tokens" not in existing_llm_kwargs
+                and "max_completion_tokens" not in existing_llm_kwargs
+            ):
+                existing_llm_kwargs["max_tokens"] = max_comp
+                merged["llm_kwargs"] = existing_llm_kwargs
+
+    # Forward exact task_id to agents (e.g. CamelHarborAgent) whose options schema
+    # declares task_name, avoiding >36-char trial_name truncation in prompts.
+    if task_id and "task_name" not in merged and "task_name" in model_fields:
+        merged["task_name"] = str(task_id)
+
+    return merged
+
+
+def _classify_harbor_exception_type(
+    exception_type: str,
+    *,
+    agent_timeout_as_zero: bool,
+) -> Literal["model_failure", "system_failure"]:
+    if exception_type in MODEL_FAILURE_EXCEPTION_TYPES:
+        return "model_failure"
+    if exception_type == "AgentTimeoutError":
+        return "model_failure" if agent_timeout_as_zero else "system_failure"
+    if exception_type in SYSTEM_FAILURE_EXCEPTION_TYPES:
+        return "system_failure"
+    return "system_failure"
+
+
+def _coerce_harbor_config(
+    harbor_config: HarborConfig | Mapping[str, Any] | None,
+) -> HarborConfig:
+    if harbor_config is None:
+        return HarborConfig()
+    if isinstance(harbor_config, HarborConfig):
+        return harbor_config
+    valid_fields = {f.name for f in dataclasses.fields(HarborConfig)}
+    filtered = {k: v for k, v in harbor_config.items() if k in valid_fields}
+    return HarborConfig(**filtered)
+
+
+def _record_stats_safe(metrics: Mapping[str, float]) -> None:
+    """Record scalar metrics to AReaL's ``stats_tracker`` when running inside a worker."""
+    if not metrics:
+        return
+    try:
+        from areal.infra import workflow_context
+        from areal.utils import stats_tracker
+
+        scope = workflow_context.stat_scope()
+        stats_tracker.get(scope).scalar(**dict(metrics))
+    except Exception:
+        # Safe no-op when invoked outside a full AReaL rollout worker (e.g. unit tests).
+        return
+
+
+class HarborAgentWorkflow:
+    """AReaL proxy-mode agent workflow backed by Harbor ``Trial`` execution.
+
+    AReaL detects ``async def run(self, data, **extra_kwargs)`` and wraps this
+    class automatically in ``OpenAIProxyWorkflow`` (and ``GroupedRolloutWorkflow``
+    when ``gconfig.n_samples > 1``).
+    """
+
+    def __init__(
+        self,
+        harbor_config: HarborConfig | dict[str, Any] | None = None,
+        gen_args: dict[str, Any] | None = None,
+        trials_root: str | None = None,
+    ) -> None:
+        self.harbor_config = _coerce_harbor_config(harbor_config)
+        self.gen_args = dict(gen_args or {})
+        self.trials_root = trials_root or self.harbor_config.trials_root
+        self._semaphore: asyncio.Semaphore | None = None
+        self._semaphore_loop: asyncio.AbstractEventLoop | None = None
+        self._agent_meta_cache: tuple[bool, type[Any] | None] | None = None
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._semaphore is None or self._semaphore_loop is not loop:
+            self._semaphore = asyncio.Semaphore(
+                self.harbor_config.max_concurrent_trials
+            )
+            self._semaphore_loop = loop
+        return self._semaphore
+
+    def _get_agent_meta(self) -> tuple[bool, type[Any] | None]:
+        if self._agent_meta_cache is None:
+            self._agent_meta_cache = is_installed_agent_class(
+                self.harbor_config.agent_name,
+                self.harbor_config.agent_import_path,
+            )
+        return self._agent_meta_cache
+
+    def _create_trial_root(self, task_id: str, session_id: str | None) -> Path:
+        slug = _sanitize_name(task_id, max_len=32)
+        suffix = _sanitize_name(session_id or uuid.uuid4().hex[:10], max_len=16)
+        if self.trials_root:
+            base = Path(self.trials_root).expanduser()
+            base.mkdir(parents=True, exist_ok=True)
+            trial_root = base / f"{slug}-{suffix}-{uuid.uuid4().hex[:6]}"
+            trial_root.mkdir(parents=True, exist_ok=True)
+            return trial_root
+        return Path(tempfile.mkdtemp(prefix=f"areal-harbor-{slug}-"))
+
+    def build_trial_config(
+        self,
+        *,
+        task_path: str | Path,
+        task_id: str,
+        trials_dir: Path,
+        base_url: str,
+        api_key: str,
+        session_id: str | None = None,
+        parser_name: str | None = None,
+    ) -> Any:
+        """Build an isolated Harbor ``TrialConfig`` wired to AReaL's proxy session."""
+        from harbor.models.environment_type import EnvironmentType
+        from harbor.models.trial.config import (
+            AgentConfig,
+            EnvironmentConfig,
+            TaskConfig,
+            TrialConfig,
+            VerifierConfig,
+        )
+
+        installed_agent, agent_cls = self._get_agent_meta()
+        api_format = resolve_api_format(
+            self.harbor_config.agent_name,
+            self.harbor_config.model_api_format,
+        )
+        resolved_base_url, allowlist_host = resolve_proxy_endpoint(
+            base_url=base_url,
+            api_format=api_format,
+            environment_type=self.harbor_config.environment_type,
+            installed_agent=installed_agent,
+            agent_name=self.harbor_config.agent_name,
+            proxy_public_base_url=self.harbor_config.proxy_public_base_url,
+            container_proxy_host=self.harbor_config.container_proxy_host,
+        )
+
+        key_env_name = resolve_api_key_env_name(api_format)
+        model_name = resolve_model_name(self.harbor_config.model_name, api_format)
+        filtered_kwargs = _filter_agent_kwargs(
+            agent_cls,
+            self.harbor_config.agent_kwargs,
+            gen_args=self.gen_args,
+            agent_name=self.harbor_config.agent_name,
+            task_id=task_id,
+        )
+        connection_fields, agent_env, agent_kwargs = _build_agent_connection_fields(
+            agent_config_cls=AgentConfig,
+            agent_cls=agent_cls,
+            base_kwargs=filtered_kwargs,
+            base_env=self.harbor_config.agent_env,
+            resolved_base_url=resolved_base_url,
+            api_format=api_format,
+            key_env_name=key_env_name,
+            api_key=api_key,
+            skip_model_parsing=self.harbor_config.skip_model_parsing,
+            model_api_format_cls=_load_model_api_format_enum(),
+        )
+
+        trial_suffix = _sanitize_name(session_id or uuid.uuid4().hex[:8], max_len=16)
+        trial_nonce = uuid.uuid4().hex[:6]
+        trial_name = (
+            f"{_sanitize_name(task_id, max_len=32)}__{trial_suffix}-{trial_nonce}"
+        )
+
+        agent_config = AgentConfig(
+            name=None
+            if self.harbor_config.agent_import_path
+            else self.harbor_config.agent_name,
+            import_path=self.harbor_config.agent_import_path,
+            model_name=model_name,
+            override_timeout_sec=self.harbor_config.override_agent_timeout_sec,
+            override_setup_timeout_sec=self.harbor_config.override_setup_timeout_sec,
+            extra_allowed_hosts=[allowlist_host] if allowlist_host else [],
+            skills=list(self.harbor_config.skills),
+            kwargs=agent_kwargs,
+            env=agent_env,
+            **connection_fields,
+        )
+
+        environment_config = EnvironmentConfig(
+            type=EnvironmentType(self.harbor_config.environment_type),
+            delete=self.harbor_config.delete_environment,
+            force_build=self.harbor_config.force_build,
+            env=dict(self.harbor_config.environment_env),
+            kwargs=dict(self.harbor_config.environment_kwargs),
+        )
+
+        verifier_config_kwargs: dict[str, Any] = {
+            "override_timeout_sec": self.harbor_config.override_verifier_timeout_sec,
+        }
+        verifier_fields = set(getattr(VerifierConfig, "model_fields", {}).keys())
+        if self.harbor_config.verifier_import_path and "import_path" in verifier_fields:
+            verifier_config_kwargs["import_path"] = (
+                self.harbor_config.verifier_import_path
+            )
+        merged_verifier_kwargs = dict(self.harbor_config.verifier_kwargs)
+        if parser_name and self.harbor_config.verifier_import_path:
+            merged_verifier_kwargs["parser_name"] = str(parser_name)
+        if merged_verifier_kwargs and "kwargs" in verifier_fields:
+            verifier_config_kwargs["kwargs"] = merged_verifier_kwargs
+        if self.harbor_config.verifier_env and "env" in verifier_fields:
+            verifier_config_kwargs["env"] = dict(self.harbor_config.verifier_env)
+
+        verifier_config = VerifierConfig(**verifier_config_kwargs)
+
+        return TrialConfig(
+            task=TaskConfig(path=Path(task_path)),
+            trial_name=trial_name,
+            trials_dir=trials_dir,
+            agent=agent_config,
+            environment=environment_config,
+            verifier=verifier_config,
+        )
+
+    async def _safe_stop_trial(self, trial: Any) -> None:
+        """Best-effort shielded teardown of a Harbor trial's sandbox environment."""
+        if trial is None:
+            return
+        stop_fn = getattr(trial, "_stop_agent_environment", None)
+        if callable(stop_fn):
+            try:
+                await asyncio.shield(stop_fn())
+                return
+            except Exception as exc:
+                logger.warning("Failed to stop Harbor trial environment: %s", exc)
+                return
+
+        env = getattr(trial, "agent_environment", None)
+        if env is not None and hasattr(env, "stop"):
+            try:
+                await asyncio.shield(
+                    env.stop(delete=self.harbor_config.delete_environment)
+                )
+            except Exception as exc:
+                logger.warning("Failed to stop Harbor agent_environment: %s", exc)
+
+    def _maybe_cleanup_trial_dir(self, trial_dir: Path, *, failed: bool) -> None:
+        retention = self.harbor_config.keep_trial_artifacts
+        should_delete = retention == "none" or (retention == "failed" and not failed)
+        if should_delete:
+            shutil.rmtree(trial_dir, ignore_errors=True)
+
+    @staticmethod
+    def _extract_timing_metrics(result: Any) -> dict[str, float]:
+        metrics: dict[str, float] = {}
+        for attr, metric_name in (
+            ("environment_setup", "harbor/env_setup_sec"),
+            ("agent_setup", "harbor/agent_setup_sec"),
+            ("agent_execution", "harbor/agent_exec_sec"),
+            ("verifier", "harbor/verifier_sec"),
+        ):
+            timing = getattr(result, attr, None)
+            if timing is None:
+                continue
+            started = getattr(timing, "started_at", None)
+            finished = getattr(timing, "finished_at", None)
+            if started is not None and finished is not None:
+                duration = (finished - started).total_seconds()
+                if math.isfinite(duration) and duration >= 0.0:
+                    metrics[metric_name] = float(duration)
+        return metrics
+
+    async def run(
+        self,
+        data: dict[str, Any],
+        **extra_kwargs: Any,
+    ) -> float:
+        """Execute a single Harbor trial against AReaL's proxy and return its reward."""
+        from harbor.trial.trial import Trial
+
+        base_url: str | None = extra_kwargs.get("base_url")
+        api_key: str | None = extra_kwargs.get("api_key")
+        session_id: str | None = extra_kwargs.get("session_id")
+        if not base_url:
+            raise ValueError("base_url is required by HarborAgentWorkflow.run()")
+        if not api_key:
+            raise ValueError("api_key is required by HarborAgentWorkflow.run()")
+
+        task_path = data.get("task_path")
+        if not task_path:
+            raise ValueError("Dataset record is missing required field 'task_path'.")
+        task_id = str(data.get("task_id") or Path(task_path).name)
+
+        metadata: dict[str, Any] = {
+            "harbor_task_id": task_id,
+            "harbor_agent": self.harbor_config.agent_import_path
+            or self.harbor_config.agent_name,
+            "harbor_environment": self.harbor_config.environment_type,
+        }
+        if "manifest_index" in data and data["manifest_index"] is not None:
+            metadata["harbor_manifest_index"] = int(data["manifest_index"])
+        _EPISODE_METADATA.set(metadata)
+        _EPISODE_METRICS.set({})
+
+        trial_root = await asyncio.to_thread(
+            self._create_trial_root, task_id, session_id
+        )
+        trial: Any = None
+        failed = False
+
+        try:
+            trial_config = self.build_trial_config(
+                task_path=task_path,
+                task_id=task_id,
+                trials_dir=trial_root,
+                base_url=base_url,
+                api_key=api_key,
+                session_id=session_id,
+                parser_name=data.get("parser_name"),
+            )
+            metadata["harbor_trial_name"] = trial_config.trial_name
+
+            async with self._get_semaphore():
+                trial = await Trial.create(trial_config)
+                try:
+                    result = await asyncio.wait_for(
+                        trial.run(),
+                        timeout=self.harbor_config.trial_timeout_sec,
+                    )
+                except TimeoutError as exc:
+                    failed = True
+                    await self._safe_stop_trial(trial)
+                    metadata["harbor_exception_type"] = "TrialWallClockTimeout"
+                    # Wall-clock timeout spans sandbox build, setup, agent, and
+                    # verifier execution; reject as a system failure rather than
+                    # penalizing the policy with reward 0.0 (Harbor's own
+                    # AgentTimeoutError still honors agent_timeout_as_zero).
+                    raise HarborSystemError(
+                        f"Harbor trial {trial_config.trial_name} exceeded wall-clock "
+                        f"timeout ({self.harbor_config.trial_timeout_sec}s).",
+                        exception_type="TrialWallClockTimeout",
+                    ) from exc
+
+            episode_metrics = self._extract_timing_metrics(result)
+
+            # Inspect exceptions recorded by Harbor's Trial lifecycle.
+            exc_info = getattr(result, "exception_info", None)
+            if exc_info is not None:
+                failed = True
+                exc_type = str(getattr(exc_info, "exception_type", "UnknownError"))
+                exc_msg = str(getattr(exc_info, "exception_message", ""))
+                metadata["harbor_exception_type"] = exc_type
+                episode_metrics[f"harbor/error/{exc_type}"] = 1.0
+                _EPISODE_METRICS.set(episode_metrics)
+
+                category = _classify_harbor_exception_type(
+                    exc_type,
+                    agent_timeout_as_zero=self.harbor_config.agent_timeout_as_zero,
+                )
+                if category == "model_failure":
+                    raise HarborModelFailureError(
+                        f"Harbor trial {trial_config.trial_name} model failure "
+                        f"({exc_type}): {exc_msg}",
+                        exception_type=exc_type,
+                    )
+                raise HarborSystemError(
+                    f"Harbor trial {trial_config.trial_name} system failure "
+                    f"({exc_type}): {exc_msg}",
+                    exception_type=exc_type,
+                )
+
+            verifier_result = getattr(result, "verifier_result", None)
+            rewards = (
+                getattr(verifier_result, "rewards", None)
+                if verifier_result is not None
+                else None
+            )
+            score = extract_reward(
+                rewards,
+                reward_key=self.harbor_config.reward_key,
+                reward_weights=self.harbor_config.reward_weights or None,
+            )
+
+            if rewards:
+                metadata["harbor_rewards"] = {
+                    str(k): float(v) for k, v in rewards.items()
+                }
+                for key, val in rewards.items():
+                    episode_metrics[f"harbor/reward/{key}"] = float(val)
+
+            episode_metrics["harbor/reward_final"] = float(score)
+            _EPISODE_METRICS.set(episode_metrics)
+            return score
+
+        except asyncio.CancelledError:
+            failed = True
+            await self._safe_stop_trial(trial)
+            raise
+        except Exception:
+            failed = True
+            raise
+        finally:
+            await asyncio.to_thread(
+                self._maybe_cleanup_trial_dir, trial_root, failed=failed
+            )
+
+    # -------------------------------------------------------------------------
+    # Optional hooks invoked by AReaL's OpenAIProxyWorkflow
+    # -------------------------------------------------------------------------
+
+    def classify_proxy_failure(
+        self,
+        error: Exception,
+        *,
+        context_overflow: bool = False,
+        interaction_count: int = 0,
+        invalid_tool_json: bool = False,
+    ) -> AgentFailureDisposition:
+        """Map Harbor exceptions to AReaL's failure dispositions."""
+        if isinstance(error, HarborSystemError):
+            return "system_failure_reject"
+        if isinstance(error, HarborModelFailureError):
+            return (
+                "model_failure_zero"
+                if interaction_count > 0
+                else "system_failure_reject"
+            )
+        if (context_overflow or invalid_tool_json) and interaction_count > 0:
+            return "model_failure_zero"
+        return "unknown_failure_reject"
+
+    def should_reject_failed_sample(
+        self,
+        error: Exception,
+        disposition: AgentFailureDisposition | None,
+    ) -> bool:
+        """Drop infra/system failures as ``None`` instead of aborting the group."""
+        return disposition in ("system_failure_reject", "unknown_failure_reject")
+
+    def get_episode_metadata(self) -> dict[str, Any]:
+        """Return bounded JSON-serializable audit metadata for the current episode."""
+        return dict(_EPISODE_METADATA.get() or {})
+
+    def record_episode_metrics(
+        self,
+        data: dict[str, Any],
+        reward: float | None,
+    ) -> None:
+        """Emit per-dimension Harbor verifier and timing metrics."""
+        _record_stats_safe(_EPISODE_METRICS.get() or {})
+
+    def record_failure_disposition(
+        self,
+        data: dict[str, Any],
+        error: Exception,
+        disposition: AgentFailureDisposition,
+    ) -> None:
+        """Emit failure counters when a Harbor episode fails or is rejected."""
+        metrics = dict(_EPISODE_METRICS.get() or {})
+        metrics[f"harbor/disposition/{disposition}"] = 1.0
+        _record_stats_safe(metrics)

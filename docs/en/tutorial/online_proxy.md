@@ -402,6 +402,9 @@ live rollout is unchanged.
 
 - [OpenClaw Example](https://github.com/areal-project/AReaL/tree/main/examples/openclaw)
   \- Complete end-to-end example with ZeroClaw
+- [Harbor RL Example](https://github.com/areal-project/AReaL/tree/main/examples/harbor)
+  \- Includes `online_driver.py` for driving Harbor trials against AReaL in online proxy
+  mode
 - [Agentic RL Tutorial](agentic_rl.md) - Agent framework integration (inline/subproc
   modes)
 - [Custom Agent Workflows](../customization/agent.md) - Creating custom agent workflows

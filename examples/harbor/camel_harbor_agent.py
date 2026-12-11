@@ -1,0 +1,611 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Harbor BaseAgent replicating AReaL/examples/terminal_bench's CamelTerminalAgent.
+
+Preserves byte-identical system prompt (``get_developer_agent_prompt`` with
+``non_think_mode=True``), user prompt framing, 4 shell tool schemas
+(``shell_exec``, ``shell_view``, ``shell_write_to_process``,
+``shell_write_content_to_file``), and ``<tool_call>`` JSON parse-error recovery
+while executing commands natively through Harbor's async ``BaseEnvironment.exec()``
+and routing every LLM request through AReaL's proxy server without mutating
+process-wide ``os.environ``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import datetime
+import importlib.util
+import json
+import re
+import shlex
+from pathlib import Path
+from typing import Any
+
+import httpx
+from harbor.agents.base import BaseAgent
+from harbor.agents.options import AgentOptions
+from harbor.environments.base import BaseEnvironment
+from harbor.models.agent.context import AgentContext
+from pydantic import Field
+
+
+def _load_get_developer_agent_prompt():
+    """Load ``examples/terminal_bench/agent/prompts.py`` directly without triggering
+    ``examples/terminal_bench/agent/__init__.py`` (which imports ``camel_ai`` and
+    ``terminal_bench``). Keeps the prompt byte-identical with zero extra deps.
+    """
+    prompts_path = (
+        Path(__file__).resolve().parents[1] / "terminal_bench" / "agent" / "prompts.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_areal_tb_prompts_isolated", prompts_path
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load prompts module from {prompts_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.get_developer_agent_prompt
+
+
+get_developer_agent_prompt = _load_get_developer_agent_prompt()
+
+try:
+    from harbor.agents.agent_auth_resolution import (
+        ModelConnectionSpec,
+        ProviderAccess,
+    )
+    from harbor.agents.capabilities import AgentCapabilities
+    from harbor.models.model_api_format import ModelApiFormat
+
+    _MODEL_CONNECTION: Any = ModelConnectionSpec(
+        base_url_destination_names={"default": None},
+        agent_provider_access=ProviderAccess(
+            api_key_candidate_names=["OPENAI_API_KEY"],
+            base_url_candidate_names=["OPENAI_BASE_URL", "OPENAI_API_BASE"],
+        ),
+        supported_api_formats=[ModelApiFormat.OPENAI_CHAT_COMPLETIONS],
+    )
+    _CAPABILITIES: Any = AgentCapabilities(base_url=True)
+except ImportError:
+    _MODEL_CONNECTION = None
+    _CAPABILITIES = None
+
+
+_TOOL_CALL_RE = re.compile(r"<tool_call>\n(.*?)\n</tool_call>", re.DOTALL)
+_SESSION_DIR = "/tmp/.camel_harbor_sessions"
+_SAFE_SESSION_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+# OpenAI function-calling schemas matching CAMEL TerminalToolkit's 4 exposed tools.
+CAMEL_TERMINAL_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "shell_exec",
+            "description": (
+                "Execute a shell command in the specified terminal session inside "
+                "the container. Use block=False for long-running commands."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Unique identifier for the terminal session.",
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to execute.",
+                    },
+                    "block": {
+                        "type": "boolean",
+                        "description": (
+                            "Wait for command completion before returning (default True)."
+                        ),
+                        "default": True,
+                    },
+                },
+                "required": ["id", "command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "shell_view",
+            "description": "View recent output from a terminal session identified by id.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Terminal session identifier.",
+                    },
+                },
+                "required": ["id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "shell_write_to_process",
+            "description": "Send input or a follow-up command to a terminal session.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Terminal session identifier.",
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "Input string or command to send.",
+                    },
+                },
+                "required": ["id", "command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "shell_write_content_to_file",
+            "description": "Write text content to a file path inside the container.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {
+                        "type": "string",
+                        "description": "Content to write to the file.",
+                    },
+                    "file_path": {
+                        "type": "string",
+                        "description": "Absolute or relative file path inside the container.",
+                    },
+                },
+                "required": ["content", "file_path"],
+            },
+        },
+    },
+]
+
+
+class CamelHarborOptions(AgentOptions):
+    """Typed options for :class:`CamelHarborAgent`."""
+
+    api_base: str | None = Field(default=None, description="Proxy OpenAI base URL.")
+    llm_kwargs: dict[str, Any] | None = Field(
+        default=None, description="Optional LLM kwargs (e.g. api_key)."
+    )
+    temperature: float | None = Field(default=1.0, description="Sampling temperature.")
+    max_tokens_per_turn: int = Field(
+        default=1024, description="Maximum completion tokens per LLM turn."
+    )
+    max_total_tokens: int = Field(
+        default=40000, description="Approximate context token budget for an episode."
+    )
+    max_iteration: int = Field(
+        default=50, description="Maximum tool-calling turns per episode."
+    )
+    max_parse_errors: int = Field(
+        default=3, description="Maximum malformed <tool_call> recovery retries."
+    )
+    command_timeout_sec: float = Field(
+        default=20.0, description="Timeout for blocking shell_exec commands."
+    )
+    request_timeout_sec: float = Field(
+        default=300.0, description="Per-request HTTP timeout to AReaL proxy."
+    )
+    non_think_mode: bool = Field(
+        default=True, description="Append /no_think to system prompt (matches SETA)."
+    )
+    fixed_date: str | None = Field(
+        default=None,
+        description="Optional fixed YYYY-MM-DD date string for byte-identical prompts.",
+    )
+    machine: str = Field(
+        default="x86_64",
+        description="Machine architecture string inserted into the developer prompt.",
+    )
+    task_name: str | None = Field(
+        default=None,
+        description="Optional explicit task name inserted into the user message.",
+    )
+
+
+def _safe_session_id(session_id: str) -> str:
+    cleaned = _SAFE_SESSION_RE.sub("_", str(session_id or "default")).strip("_")
+    return (cleaned or "default")[:48]
+
+
+def detect_tool_call_parse_error(content: str) -> str | None:
+    """Detect malformed ``<tool_call>`` JSON blocks matching ``ChatAgentTrace``."""
+    if not content or "<tool_call>\n" not in content:
+        return None
+    matches = _TOOL_CALL_RE.findall(content)
+    for raw in matches:
+        try:
+            json.loads(raw.strip())
+        except json.JSONDecodeError as exc:
+            return (
+                f"JSON parse error in <tool_call> block: {exc}. "
+                "Please emit valid JSON adhering strictly to the tool schema."
+            )
+    return None
+
+
+def _strip_provider_prefix(model_name: str | None) -> str:
+    if not model_name:
+        return "default"
+    if "/" in model_name:
+        provider, rest = model_name.split("/", 1)
+        if provider in ("openai", "anthropic", "hosted_vllm"):
+            return rest
+    return model_name
+
+
+class CamelHarborAgent(BaseAgent):
+    """Host-side Harbor ``BaseAgent`` aligned with ``CamelTerminalAgent``."""
+
+    MODEL_CONNECTION = _MODEL_CONNECTION
+    if _CAPABILITIES is not None:
+        capabilities = _CAPABILITIES
+    options_model = CamelHarborOptions
+    options: CamelHarborOptions
+
+    def __init__(
+        self,
+        logs_dir: Path,
+        model_name: str | None = None,
+        *,
+        extra_env: dict[str, str] | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self._injected_http_client = http_client
+        super().__init__(
+            logs_dir=logs_dir,
+            model_name=model_name,
+            extra_env=extra_env,
+            **kwargs,
+        )
+
+    @staticmethod
+    def name() -> str:
+        return "camel-harbor-agent"
+
+    def version(self) -> str:
+        return "0.1.0"
+
+    async def setup(self, environment: BaseEnvironment) -> None:
+        await environment.exec(command=f"mkdir -p {shlex.quote(_SESSION_DIR)}")
+
+    def _resolve_endpoint_and_key(self) -> tuple[str, str]:
+        base_url = (
+            getattr(self, "_base_url", None)
+            or self.options.api_base
+            or self._extra_env.get("OPENAI_BASE_URL")
+            or self._extra_env.get("OPENAI_API_BASE")
+        )
+        api_key = (self.options.llm_kwargs or {}).get("api_key") or self._extra_env.get(
+            "OPENAI_API_KEY"
+        )
+        if not base_url:
+            raise ValueError(
+                "CamelHarborAgent requires base_url / api_base / OPENAI_BASE_URL."
+            )
+        if not api_key:
+            raise ValueError(
+                "CamelHarborAgent requires api_key via llm_kwargs or extra_env."
+            )
+        return str(base_url).rstrip("/"), str(api_key)
+
+    def build_initial_messages(self, instruction: str) -> list[dict[str, Any]]:
+        """Construct system + user messages matching ``CamelTerminalAgent``."""
+        date_str = self.options.fixed_date or str(datetime.date.today())
+        system_prompt = get_developer_agent_prompt(
+            current_date=date_str,
+            system="Linux (in Docker)",
+            machine=self.options.machine,
+            is_workforce=False,
+            non_think_mode=self.options.non_think_mode,
+        )
+        task_name = (
+            self.options.task_name
+            or (self.session_id.split("__", 1)[0] if self.session_id else None)
+            or self.logs_dir.parent.name
+        )
+        user_content = f"Task name:{task_name}\nTask instruction: {instruction}"
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+
+    async def _execute_tool(
+        self,
+        environment: BaseEnvironment,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> str:
+        if tool_name == "shell_exec":
+            sid = _safe_session_id(str(arguments.get("id", "default")))
+            cmd = str(arguments.get("command", ""))
+            block = bool(arguments.get("block", True))
+            log_path = f"{_SESSION_DIR}/{sid}.log"
+            cwd_path = f"{_SESSION_DIR}/{sid}.cwd"
+            tmux_session = f"camel_{sid}"
+
+            if block:
+                script = (
+                    f"mkdir -p {shlex.quote(_SESSION_DIR)}; "
+                    f"if [ -f {shlex.quote(cwd_path)} ]; then "
+                    f'cd "$(cat {shlex.quote(cwd_path)})" 2>/dev/null || true; fi; '
+                    f"trap 'pwd > {shlex.quote(cwd_path)}' EXIT; "
+                    f"{cmd}"
+                )
+                wrapped = (
+                    f"bash -lc {shlex.quote(script)} 2>&1 | tee {shlex.quote(log_path)}; "
+                    "exit ${PIPESTATUS[0]}"
+                )
+                try:
+                    res = await asyncio.wait_for(
+                        environment.exec(command=wrapped),
+                        timeout=self.options.command_timeout_sec,
+                    )
+                except TimeoutError:
+                    return (
+                        f"Command timed out after {self.options.command_timeout_sec}s. "
+                        "Use block=False for long-running commands."
+                    )
+                output = (res.stdout or "") + (f"\n{res.stderr}" if res.stderr else "")
+                return f"[exit_code={res.return_code}]\n{output[:12000]}"
+
+            bg_inner = (
+                f"if [ -f {shlex.quote(cwd_path)} ]; then "
+                f'cd "$(cat {shlex.quote(cwd_path)})" 2>/dev/null || true; fi; '
+                f"{cmd}"
+            )
+            bg_cmd = (
+                f"mkdir -p {shlex.quote(_SESSION_DIR)} && "
+                f"if command -v tmux >/dev/null 2>&1; then "
+                f"tmux kill-session -t {shlex.quote(tmux_session)} 2>/dev/null || true; "
+                f"tmux new-session -d -s {shlex.quote(tmux_session)} "
+                f"{shlex.quote(f'bash -lc {shlex.quote(bg_inner)}')}; "
+                f"tmux pipe-pane -o -t {shlex.quote(tmux_session)} "
+                f"{shlex.quote(f'cat >> {shlex.quote(log_path)}')}; "
+                f"else "
+                f"nohup bash -lc {shlex.quote(bg_inner)} > {shlex.quote(log_path)} 2>&1 & "
+                f"fi"
+            )
+            await environment.exec(command=bg_cmd)
+            return f"Started background command in session '{sid}' (log: {log_path})."
+
+        if tool_name == "shell_view":
+            sid = _safe_session_id(str(arguments.get("id", "default")))
+            log_path = f"{_SESSION_DIR}/{sid}.log"
+            tmux_session = f"camel_{sid}"
+            res = await environment.exec(
+                command=(
+                    f"if command -v tmux >/dev/null 2>&1 && "
+                    f"tmux has-session -t {shlex.quote(tmux_session)} 2>/dev/null; then "
+                    f"tmux capture-pane -p -S -200 -t {shlex.quote(tmux_session)}; "
+                    f"elif [ -f {shlex.quote(log_path)} ]; then "
+                    f"tail -c 12000 {shlex.quote(log_path)}; "
+                    f"else echo 'No output recorded for session {sid}.'; fi"
+                )
+            )
+            return res.stdout or ""
+
+        if tool_name == "shell_write_to_process":
+            sid = _safe_session_id(str(arguments.get("id", "default")))
+            cmd = str(arguments.get("command", ""))
+            log_path = f"{_SESSION_DIR}/{sid}.log"
+            cwd_path = f"{_SESSION_DIR}/{sid}.cwd"
+            tmux_session = f"camel_{sid}"
+            fallback_script = (
+                f"mkdir -p {shlex.quote(_SESSION_DIR)}; "
+                f"if [ -f {shlex.quote(cwd_path)} ]; then "
+                f'cd "$(cat {shlex.quote(cwd_path)})" 2>/dev/null || true; fi; '
+                f"trap 'pwd > {shlex.quote(cwd_path)}' EXIT; "
+                f"{cmd}"
+            )
+            wrapped = (
+                f"mkdir -p {shlex.quote(_SESSION_DIR)} && "
+                f"if command -v tmux >/dev/null 2>&1 && "
+                f"tmux has-session -t {shlex.quote(tmux_session)} 2>/dev/null; then "
+                f"tmux send-keys -t {shlex.quote(tmux_session)} -l {shlex.quote(cmd)} && "
+                f"tmux send-keys -t {shlex.quote(tmux_session)} Enter && "
+                f"sleep 0.5 && "
+                f"tmux capture-pane -p -S -200 -t {shlex.quote(tmux_session)}; "
+                f"else "
+                f"bash -lc {shlex.quote(fallback_script)} 2>&1 | tee -a {shlex.quote(log_path)}; "
+                "exit ${PIPESTATUS[0]}; "
+                f"fi"
+            )
+            try:
+                res = await asyncio.wait_for(
+                    environment.exec(command=wrapped),
+                    timeout=self.options.command_timeout_sec,
+                )
+            except TimeoutError:
+                return (
+                    f"Command timed out after {self.options.command_timeout_sec}s "
+                    f"in session '{sid}'."
+                )
+            output = (res.stdout or "") + (f"\n{res.stderr}" if res.stderr else "")
+            return f"[exit_code={res.return_code}]\n{output[:12000]}"
+
+        if tool_name == "shell_write_content_to_file":
+            file_path = str(arguments.get("file_path", ""))
+            content = str(arguments.get("content", ""))
+            if not file_path:
+                return "Error: file_path must not be empty."
+            encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+            write_cmd = (
+                f'mkdir -p "$(dirname {shlex.quote(file_path)})" && '
+                f"printf '%s' {shlex.quote(encoded)} | base64 -d > {shlex.quote(file_path)}"
+            )
+            res = await environment.exec(command=write_cmd)
+            if res.return_code != 0:
+                return (
+                    f"Error writing {file_path} (exit_code={res.return_code}): "
+                    f"{res.stderr or res.stdout or ''}"
+                )
+            return f"Successfully wrote {len(content)} characters to {file_path}."
+
+        return f"Error: unknown tool '{tool_name}'."
+
+    async def run(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> None:
+        base_url, api_key = self._resolve_endpoint_and_key()
+        endpoint = (
+            f"{base_url}/chat/completions"
+            if base_url.endswith("/v1")
+            else f"{base_url}/v1/chat/completions"
+        )
+        wire_model = _strip_provider_prefix(self.model_name)
+
+        messages = self.build_initial_messages(instruction)
+        parse_errors = 0
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        turns_executed = 0
+
+        owns_client = self._injected_http_client is None
+        client = self._injected_http_client or httpx.AsyncClient(
+            timeout=self.options.request_timeout_sec
+        )
+
+        try:
+            for _ in range(self.options.max_iteration):
+                turns_executed += 1
+                payload: dict[str, Any] = {
+                    "model": wire_model,
+                    "messages": messages,
+                    "tools": CAMEL_TERMINAL_TOOL_SCHEMAS,
+                    "max_tokens": self.options.max_tokens_per_turn,
+                }
+                if self.options.temperature is not None:
+                    payload["temperature"] = self.options.temperature
+
+                resp = await client.post(
+                    endpoint,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json=payload,
+                )
+                if resp.status_code == 400:
+                    err_text = resp.text.lower()
+                    if any(
+                        tok in err_text
+                        for tok in (
+                            "context_length",
+                            "context length",
+                            "maximum context",
+                            "exceeds",
+                            "too many tokens",
+                        )
+                    ):
+                        break
+                resp.raise_for_status()
+                body = resp.json()
+
+                usage = body.get("usage") or {}
+                turn_prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                turn_completion_tokens = int(usage.get("completion_tokens") or 0)
+                total_prompt_tokens += turn_prompt_tokens
+                total_completion_tokens += turn_completion_tokens
+
+                choices = body.get("choices") or []
+                if not choices:
+                    break
+
+                assistant_msg = choices[0].get("message") or {}
+                content = assistant_msg.get("content") or ""
+                tool_calls = assistant_msg.get("tool_calls") or []
+
+                recorded_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": content,
+                }
+                if tool_calls:
+                    recorded_msg["tool_calls"] = tool_calls
+                messages.append(recorded_msg)
+
+                if not tool_calls:
+                    parse_err = detect_tool_call_parse_error(content)
+                    if (
+                        parse_err is not None
+                        and parse_errors < self.options.max_parse_errors
+                    ):
+                        parse_errors += 1
+                        messages.append({"role": "user", "content": parse_err})
+                        continue
+                    break
+
+                for tc in tool_calls:
+                    fn = tc.get("function") or {}
+                    tool_name = str(fn.get("name") or "")
+                    raw_args = fn.get("arguments") or "{}"
+                    tc_id = str(tc.get("id") or f"call_{turns_executed}")
+                    try:
+                        parsed_args = (
+                            json.loads(raw_args)
+                            if isinstance(raw_args, str)
+                            else dict(raw_args)
+                        )
+                        if not isinstance(parsed_args, dict):
+                            raise ValueError(
+                                "Tool arguments must decode to a JSON object."
+                            )
+                        tool_output = await self._execute_tool(
+                            environment, tool_name, parsed_args
+                        )
+                    except Exception as exc:
+                        tool_output = f"Tool execution error ({tool_name}): {exc}"
+
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "name": tool_name,
+                            "content": tool_output,
+                        }
+                    )
+
+                if (
+                    turn_prompt_tokens + turn_completion_tokens
+                    >= self.options.max_total_tokens
+                ):
+                    break
+        finally:
+            if owns_client:
+                await client.aclose()
+
+            transcript = {
+                "agent": self.name(),
+                "model": wire_model,
+                "turns": turns_executed,
+                "parse_errors": parse_errors,
+                "prompt_tokens": total_prompt_tokens,
+                "completion_tokens": total_completion_tokens,
+                "messages": messages,
+            }
+            transcript_payload = json.dumps(transcript, indent=2)
+
+            def _write_transcript() -> None:
+                self.logs_dir.mkdir(parents=True, exist_ok=True)
+                (self.logs_dir / "camel_harbor_transcript.json").write_text(
+                    transcript_payload, encoding="utf-8"
+                )
+
+            await asyncio.to_thread(_write_transcript)
+            if hasattr(context, "n_input_tokens"):
+                context.n_input_tokens = total_prompt_tokens
+            if hasattr(context, "n_output_tokens"):
+                context.n_output_tokens = total_completion_tokens

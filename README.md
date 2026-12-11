@@ -185,6 +185,7 @@ For Megatron MoE router replay experiments, see the
 | **[General Agent](examples/agent_workflow/)**            | General agentic training with any agentic frameworks                      | [Guide](docs/en/tutorial/agentic_rl.md)                                      |
 | **[Hermes Online RL](examples/hermes/)**                 | End-to-end Online RL loop with Hermes agent under AReaL 2.0               | [Guide](examples/hermes/README.md)                                           |
 | **[Coding Agent RL](examples/swe/)**                     | End-to-end coding-agent RL training with AReaL-SWEAgent/Claude Code Agent | [Guide](examples/swe/README.md)                                              |
+| **[Harbor Environments](examples/harbor/)**              | RL training on Harbor tasks, registries, and containerized agents         | [Guide](examples/harbor/README.md)                                           |
 | **[Tau2 Customer Service](examples/tau2/)**              | Customer service agent on Tau2-Bench (retail, airline, telecom)           | [Paper](https://arxiv.org/abs/2601.22607)                                    |
 | **[Search Agent](examples/search_agent/)**               | End-to-end search agent with Tongyi-DeepResearch workflow                 | [Training Curve](examples/search_agent/tongyi_deepresearch/reward_curve.png) |
 | **[Tool-Integrated Reasoning](examples/tir/)**           | Multi-turn tool calling during reasoning (Python executor, calculator)    | [Training Curve](examples/tir/figures/task_reward.png)                       |

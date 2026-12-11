@@ -342,6 +342,14 @@ frameworks and SDKs:
   [LangChain example](https://github.com/areal-project/AReaL/blob/main/areal/workflow/langchain/math_agent.py)
   for details.
 
+- **Harbor Environments**: Train agents directly on
+  [Harbor](https://github.com/harbor-framework/harbor) tasks, registries
+  (`terminal-bench@2.0`), multi-reward recipes, and container-installed agents
+  (`terminus-2`, `mini-swe-agent`, `claude-code`, `codex`) over Docker or cloud
+  sandboxes. See the
+  [Harbor RL example](https://github.com/areal-project/AReaL/tree/main/examples/harbor)
+  for single-GPU and multi-GPU configs.
+
 ## Online Mode
 
 For scenarios where the agent code runs _outside_ of AReaL (e.g., external agent
