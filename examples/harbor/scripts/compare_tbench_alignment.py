@@ -16,10 +16,216 @@ import argparse
 import csv
 import json
 import math
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
+
+_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_XML_FUNCTION_BLOCK_RE = re.compile(
+    r"\A<function=([^>\s]+)>\s*(.*?)\s*</function>\Z",
+    re.DOTALL,
+)
+
+
+def _extract_gen_texts(rec: dict[str, Any]) -> list[str]:
+    """Extract assistant generation turn strings from a rollout JSONL record."""
+    segs = rec.get("segments")
+    if isinstance(segs, list):
+        texts = [
+            str(s.get("text") or "")
+            for s in segs
+            if isinstance(s, dict) and s.get("role") == "gen"
+        ]
+        if texts:
+            return texts
+    comp = str(rec.get("completion") or "")
+    return [comp] if comp else []
+
+
+def _is_repetitive_generation(text: str, *, min_tokens: int = 40) -> bool:
+    """Return True if generated text exhibits degenerate n-gram repetition loops."""
+    tokens = text.split()
+    if len(tokens) < min_tokens:
+        return False
+    ngrams = [tuple(tokens[i : i + 4]) for i in range(len(tokens) - 3)]
+    if not ngrams:
+        return False
+    unique_ratio = len(set(ngrams)) / len(ngrams)
+    return unique_ratio < 0.50
+
+
+def _has_malformed_tool_call(gen_texts: list[str]) -> bool:
+    """Return True if any generated turn contains an unclosed or unparseable <tool_call>."""
+    for text in gen_texts:
+        if "<tool_call>" not in text:
+            continue
+        if text.count("<tool_call>") != text.count("</tool_call>"):
+            return True
+        for raw in _TOOL_CALL_BLOCK_RE.findall(text):
+            stripped = raw.strip()
+            if (
+                stripped.startswith("<function")
+                or "<function=" in stripped
+                or "<parameter=" in stripped
+            ):
+                if _XML_FUNCTION_BLOCK_RE.match(stripped) is None:
+                    return True
+                continue
+            try:
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, dict):
+                    return True
+            except Exception:
+                return True
+    return False
+
+
+def parse_main_log_step_metrics(main_log_path: str | Path) -> list[dict[str, float]]:
+    """Extract per-step PPO stability metrics from AReaL's ``main.log``."""
+    path = Path(main_log_path).expanduser().resolve()
+    if not path.is_file():
+        return []
+    text = path.read_text(encoding="utf-8", errors="replace")
+    blocks = re.split(r"Train step \d+/\d+ done\.", text)
+    step_metrics: list[dict[str, float]] = []
+    patterns = {
+        "kl_div_dual_avg": r"kl_div_dual/avg\s*│\s*([0-9.eE+-]+)",
+        "behave_imp_weight_avg": r"behave_imp_weight/avg\s*│\s*([0-9.eE+-]+)",
+        "entropy_avg": r"ppo_actor/update/entropy/avg\s*│\s*([0-9.eE+-]+)",
+        "grad_norm": r"ppo_actor/update/grad_norm\s*│\s*([0-9.eE+-]+)",
+        "clip_ratio_avg": r"ppo_actor/update/clip_ratio/avg\s*│\s*([0-9.eE+-]+)",
+        "rs_filtered_fraction": r"ppo_actor/update/rs_filtered_fraction\s*│\s*([0-9.eE+-]+)",
+        "harbor_pass_ratio": r"rollout/harbor/reward/pass_ratio\s*│\s*([0-9.eE+-]+)",
+        "harbor_all_passed": r"rollout/harbor/reward/all_passed\s*│\s*([0-9.eE+-]+)",
+    }
+    # The stats table is printed right AFTER each "Train step X/Y done." line.
+    for block in blocks[1:]:
+        entry: dict[str, float] = {}
+        for key, pat in patterns.items():
+            m = re.search(pat, block)
+            if m:
+                try:
+                    entry[key] = float(m.group(1))
+                except ValueError:
+                    pass
+        if entry:
+            step_metrics.append(entry)
+    return step_metrics
+
+
+def detect_collapse_warnings(
+    per_version: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Inspect per-version rollout & PPO stats and emit structured RL collapse warnings."""
+    warnings: list[dict[str, Any]] = []
+    if not per_version:
+        return warnings
+
+    init_turns = float(per_version[0].get("mean_turns") or 1.0)
+    peak_full_pass = 0.0
+    zero_full_pass_streak = 0
+
+    for row in per_version:
+        v = int(row["version"])
+        rep_rate = float(row.get("repetition_rate") or 0.0)
+        mal_rate = float(row.get("malformed_tool_call_rate") or 0.0)
+        turns = float(row.get("mean_turns") or 1.0)
+        full_pass = float(row.get("full_pass_rate") or 0.0)
+        peak_full_pass = max(peak_full_pass, full_pass)
+
+        if rep_rate >= 0.25:
+            warnings.append(
+                {
+                    "version": v,
+                    "code": "REPETITION_COLLAPSE",
+                    "message": (
+                        f"v{v}: degenerate repetition loop detected in "
+                        f"{rep_rate * 100:.1f}% of rollouts."
+                    ),
+                }
+            )
+        if mal_rate >= 0.30:
+            warnings.append(
+                {
+                    "version": v,
+                    "code": "TOOL_CALL_SYNTAX_COLLAPSE",
+                    "message": (
+                        f"v{v}: malformed/unclosed <tool_call> syntax in "
+                        f"{mal_rate * 100:.1f}% of rollouts."
+                    ),
+                }
+            )
+        if (
+            v > 0
+            and init_turns >= 8.0
+            and turns <= 4.5
+            and (mal_rate >= 0.20 or rep_rate >= 0.15)
+        ):
+            warnings.append(
+                {
+                    "version": v,
+                    "code": "TURN_FLOOR_COLLAPSE",
+                    "message": (
+                        f"v{v}: mean_turns collapsed from {init_turns:.2f} to "
+                        f"{turns:.2f} alongside syntax/repetition degradation."
+                    ),
+                }
+            )
+
+        if full_pass == 0.0:
+            zero_full_pass_streak += 1
+        else:
+            zero_full_pass_streak = 0
+        if peak_full_pass >= 0.20 and zero_full_pass_streak >= 3:
+            warnings.append(
+                {
+                    "version": v,
+                    "code": "ZERO_FULL_PASS_STREAK",
+                    "message": (
+                        f"v{v}: {zero_full_pass_streak} consecutive steps with "
+                        f"0% full-pass solve rate (peak was {peak_full_pass * 100:.1f}%)."
+                    ),
+                }
+            )
+
+        entropy = row.get("entropy_avg")
+        if entropy is not None and (float(entropy) < 0.05 or float(entropy) > 1.5):
+            warnings.append(
+                {
+                    "version": v,
+                    "code": "ENTROPY_ANOMALY",
+                    "message": (
+                        f"v{v}: policy entropy_avg={float(entropy):.4f} outside "
+                        "healthy range [0.05, 1.50]."
+                    ),
+                }
+            )
+        kl_dual = row.get("kl_div_dual_avg")
+        if kl_dual is not None and float(kl_dual) > 0.05:
+            warnings.append(
+                {
+                    "version": v,
+                    "code": "KL_SPIKE",
+                    "message": (
+                        f"v{v}: kl_div_dual/avg={float(kl_dual):.4f} exceeded 0.05."
+                    ),
+                }
+            )
+        grad_norm = row.get("grad_norm")
+        if grad_norm is not None and float(grad_norm) > 5.0:
+            warnings.append(
+                {
+                    "version": v,
+                    "code": "GRAD_NORM_SPIKE",
+                    "message": (
+                        f"v{v}: grad_norm={float(grad_norm):.4f} exceeded 5.0."
+                    ),
+                }
+            )
+
+    return warnings
 
 
 def load_rollout_records(rollout_dir: str | Path) -> list[dict[str, Any]]:
@@ -86,12 +292,14 @@ def audit_rollouts(
     records: list[dict[str, Any]],
     *,
     expected_min_versions: int = 1,
+    main_log_metrics: list[dict[str, float]] | None = None,
 ) -> dict[str, Any]:
-    """Validate rollout integrity and aggregate per-version training statistics."""
+    """Validate rollout integrity, aggregate per-version stats, and detect RL collapse."""
     if not records:
         return {
             "passed": False,
             "errors": ["No rollout records found."],
+            "collapse_warnings": [],
             "total_records": 0,
             "versions": [],
             "per_version": [],
@@ -145,7 +353,7 @@ def audit_rollouts(
         )
 
     per_version: list[dict[str, Any]] = []
-    for v in sorted_versions:
+    for idx, v in enumerate(sorted_versions):
         rows = by_version[v]
         valid_rewards = [
             float(r["reward"])
@@ -159,6 +367,8 @@ def audit_rollouts(
             for r in rows
         ]
         turns: list[int] = []
+        repetitive_rows = 0
+        malformed_tool_rows = 0
         for r in rows:
             segs = r.get("segments")
             if isinstance(segs, list):
@@ -167,6 +377,11 @@ def audit_rollouts(
                 )
                 if gen_segs > 0:
                     turns.append(gen_segs)
+            gen_texts = _extract_gen_texts(r)
+            if any(_is_repetitive_generation(t) for t in gen_texts):
+                repetitive_rows += 1
+            if _has_malformed_tool_call(gen_texts):
+                malformed_tool_rows += 1
 
         mean_reward = sum(valid_rewards) / len(valid_rewards) if valid_rewards else 0.0
         full_pass_rate = (
@@ -174,22 +389,37 @@ def audit_rollouts(
             if valid_rewards
             else 0.0
         )
-        per_version.append(
-            {
-                "version": v,
-                "num_records": len(rows),
-                "unique_task_ids": len({r.get("task_id") for r in rows}),
-                "mean_reward": round(mean_reward, 6),
-                "full_pass_rate": round(full_pass_rate, 6),
-                "mean_prompt_len": round(sum(prompt_lens) / len(prompt_lens), 2),
-                "mean_completion_len": round(sum(comp_lens) / len(comp_lens), 2),
-                "mean_turns": round(sum(turns) / len(turns), 2) if turns else 1.0,
-            }
-        )
+        row_entry: dict[str, Any] = {
+            "version": v,
+            "num_records": len(rows),
+            "unique_task_ids": len({r.get("task_id") for r in rows}),
+            "mean_reward": round(mean_reward, 6),
+            "full_pass_rate": round(full_pass_rate, 6),
+            "mean_prompt_len": round(sum(prompt_lens) / len(prompt_lens), 2),
+            "mean_completion_len": round(sum(comp_lens) / len(comp_lens), 2),
+            "mean_turns": round(sum(turns) / len(turns), 2) if turns else 1.0,
+            "repetition_rate": round(repetitive_rows / len(rows), 4),
+            "malformed_tool_call_rate": round(malformed_tool_rows / len(rows), 4),
+        }
+        if main_log_metrics and idx < len(main_log_metrics):
+            step_m = main_log_metrics[idx]
+            for key in (
+                "entropy_avg",
+                "kl_div_dual_avg",
+                "behave_imp_weight_avg",
+                "grad_norm",
+                "clip_ratio_avg",
+                "rs_filtered_fraction",
+            ):
+                if key in step_m:
+                    row_entry[key] = round(step_m[key], 6)
+        per_version.append(row_entry)
 
+    collapse_warnings = detect_collapse_warnings(per_version)
     return {
         "passed": len(errors) == 0,
         "errors": errors,
+        "collapse_warnings": collapse_warnings,
         "total_records": len(records),
         "versions": sorted_versions,
         "non_finite_rewards": non_finite_rewards,
@@ -225,12 +455,18 @@ def write_audit_outputs(
         "mean_prompt_len",
         "mean_completion_len",
         "mean_turns",
+        "repetition_rate",
+        "malformed_tool_call_rate",
+        "entropy_avg",
+        "kl_div_dual_avg",
+        "behave_imp_weight_avg",
+        "grad_norm",
     ]
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for row in rows:
-            writer.writerow({k: row.get(k) for k in fieldnames})
+            writer.writerow({k: row.get(k, "") for k in fieldnames})
     written["metrics_csv"] = str(csv_path)
 
     if plot_curve and rows:
@@ -243,31 +479,83 @@ def write_audit_outputs(
             xs = [r["version"] for r in rows]
             ys = [r["mean_reward"] for r in rows]
             passes = [r["full_pass_rate"] for r in rows]
+            turns = [float(r.get("mean_turns") or 1.0) for r in rows]
+            degen = [
+                max(
+                    float(r.get("repetition_rate") or 0.0),
+                    float(r.get("malformed_tool_call_rate") or 0.0),
+                )
+                for r in rows
+            ]
+            collapse_versions = {
+                int(w["version"])
+                for w in (summary.get("collapse_warnings") or [])
+                if "version" in w
+            }
             upper_y = max(
                 1.05, max(max(ys, default=0.0), max(passes, default=0.0)) * 1.1
             )
 
-            fig, ax = plt.subplots(figsize=(8, 4.5))
-            ax.plot(
+            fig, (ax1, ax2) = plt.subplots(
+                2,
+                1,
+                figsize=(8.5, 6.8),
+                sharex=True,
+                gridspec_kw={"height_ratios": [1.3, 1.0]},
+            )
+            ax1.plot(
                 xs,
                 ys,
                 marker="o",
-                label="mean row reward (discounted if turn_discount < 1)",
+                label="Mean episode pass_ratio (dense test pass fraction)",
                 linewidth=2,
             )
-            ax.plot(
+            ax1.plot(
                 xs,
                 passes,
                 marker="s",
                 linestyle="--",
-                label="fraction with row reward >= 1.0",
+                label="Full-pass solve rate (all tests passed, reward >= 1.0)",
             )
-            ax.set_xlabel("Policy Version / Step")
-            ax.set_ylabel("Row Reward")
-            ax.set_ylim(0.0, upper_y)
-            ax.set_title("AReaL + Harbor Terminal-Bench Rollout Reward")
-            ax.grid(True, alpha=0.3)
-            ax.legend()
+            for cv in sorted(collapse_versions):
+                ax1.axvspan(cv - 0.35, cv + 0.35, color="red", alpha=0.12)
+                ax2.axvspan(cv - 0.35, cv + 0.35, color="red", alpha=0.12)
+            ax1.set_ylabel("Episode Reward / Pass Rate")
+            ax1.set_ylim(0.0, upper_y)
+            ax1.set_title("AReaL + Harbor Terminal-Bench Training Mini-Batch Audit")
+            ax1.grid(True, alpha=0.3)
+            ax1.legend(loc="upper right")
+
+            l1 = ax2.plot(
+                xs,
+                turns,
+                marker="^",
+                color="tab:green",
+                linewidth=1.8,
+                label="Mean turns / episode",
+            )
+            ax2.set_xlabel("Policy Version / Step")
+            ax2.set_ylabel("Mean Turns", color="tab:green")
+            ax2.set_ylim(0.0, max(21.0, max(turns, default=1.0) * 1.4))
+            ax2.grid(True, alpha=0.3)
+
+            ax2_r = ax2.twinx()
+            l2 = ax2_r.plot(
+                xs,
+                degen,
+                marker="x",
+                linestyle=":",
+                color="tab:red",
+                linewidth=1.8,
+                label="Malformed / repetitive rollout rate",
+            )
+            ax2_r.set_ylabel("Degenerate Rate", color="tab:red")
+            ax2_r.set_ylim(0.0, 1.15)
+
+            lines = l1 + l2
+            labels = [line.get_label() for line in lines]
+            ax2.legend(lines, labels, loc="upper right")
+
             fig.tight_layout()
 
             png_path = out / "harbor_tbench_reward.png"
@@ -304,6 +592,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Minimum number of policy versions required for pass status.",
     )
     parser.add_argument(
+        "--main-log",
+        default="",
+        help="Optional path to AReaL main.log for entropy/KL/grad_norm collapse checks.",
+    )
+    parser.add_argument(
         "--no-plot",
         action="store_true",
         help="Skip matplotlib PNG generation.",
@@ -314,12 +607,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     records = load_rollout_records(args.rollout_dir)
-    summary = audit_rollouts(records, expected_min_versions=args.expected_min_versions)
+    main_log_metrics = (
+        parse_main_log_step_metrics(args.main_log) if args.main_log else None
+    )
+    summary = audit_rollouts(
+        records,
+        expected_min_versions=args.expected_min_versions,
+        main_log_metrics=main_log_metrics,
+    )
     if args.trials_dir:
         trial_rewards = load_harbor_trial_rewards(args.trials_dir)
         summary["harbor_trial_reward_files"] = len(trial_rewards)
 
     written = write_audit_outputs(summary, args.output_dir, plot_curve=not args.no_plot)
+    for warn in summary.get("collapse_warnings") or []:
+        sys.stderr.write(f"[RL COLLAPSE WARNING] [{warn['code']}] {warn['message']}\n")
     sys.stdout.write(
         json.dumps({"summary": summary, "written": written}, indent=2) + "\n"
     )

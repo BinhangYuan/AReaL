@@ -1768,6 +1768,36 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(bad_summary["passed"])
             self.assertGreaterEqual(len(bad_summary["errors"]), 3)
 
+            # RL collapse detection flags repetition and malformed <tool_call> loops
+            gibberish = "<tool_call> " + " ".join(["import dis import json"] * 25)
+            collapsed = audit_rollouts(
+                [
+                    {
+                        "_version_dir": 0,
+                        "task_id": 0,
+                        "seqlen": 500,
+                        "prompt_len": 100,
+                        "reward": 1.0,
+                        "completion": "clean output",
+                        "segments": [{"role": "gen", "text": "ls -la"}] * 10,
+                    },
+                    {
+                        "_version_dir": 1,
+                        "task_id": 0,
+                        "seqlen": 500,
+                        "prompt_len": 100,
+                        "reward": 0.0,
+                        "completion": gibberish,
+                        "segments": [{"role": "gen", "text": gibberish}] * 4,
+                    },
+                ],
+                expected_min_versions=2,
+            )
+            codes = {w["code"] for w in collapsed["collapse_warnings"]}
+            self.assertIn("REPETITION_COLLAPSE", codes)
+            self.assertIn("TOOL_CALL_SYNTAX_COLLAPSE", codes)
+            self.assertIn("TURN_FLOOR_COLLAPSE", codes)
+
     def test_1gpu_and_2gpu_disagg_yaml_configs(self) -> None:
         try:
             import yaml
