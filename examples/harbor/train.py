@@ -136,16 +136,20 @@ def main(args: list[str]) -> None:
         harbor_config=harbor_cfg_dict,
         gen_args=dict(
             temperature=config.gconfig.temperature,
+            top_p=config.gconfig.top_p,
             max_completion_tokens=config.gconfig.max_new_tokens,
         ),
         trials_root=trials_root,
     )
 
+    eval_gconfig = config.eval_gconfig or config.gconfig
+    eval_temperature = 0.0 if eval_gconfig.greedy else eval_gconfig.temperature
     eval_workflow_kwargs = dict(
         harbor_config=harbor_cfg_dict,
         gen_args=dict(
-            temperature=0.0,
-            max_completion_tokens=config.gconfig.max_new_tokens,
+            temperature=eval_temperature,
+            top_p=eval_gconfig.top_p,
+            max_completion_tokens=eval_gconfig.max_new_tokens,
         ),
         trials_root=os.path.join(trials_root, "eval"),
     )

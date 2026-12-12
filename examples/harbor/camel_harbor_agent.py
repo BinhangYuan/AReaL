@@ -181,6 +181,46 @@ CAMEL_TERMINAL_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+_CLEAN_TERMINAL_SYSTEM_PROMPT = """\
+You are a Linux software engineering agent operating inside an isolated Docker container ({system}, {machine}). Current date: {current_date}.
+
+Your goal is to fully solve the user's task and verify the final result inside the container.
+
+Available tools (use ONLY these 4 tool names and follow their exact JSON/XML schemas):
+- `shell_exec(id, command, block=True)`: Run a shell command in a persistent session.
+  - ALWAYS keep `block=True` (default) for regular commands, package installs (`apt-get`, `pip`, `uv`), compilation, scripts, and tests.
+  - Use `block=False` ONLY for long-running background daemons/servers that never exit on their own.
+- `shell_write_content_to_file(file_path, content)`: Write or overwrite a file cleanly using absolute paths.
+- `shell_view(id)`: Read output of a background command previously started with `block=False`. NEVER call `shell_view` on a session unless you already started a background command in that session.
+- `shell_write_to_process(id, input)`: Send stdin to an interactive background process.
+
+Workflow rules:
+1. Start by inspecting the workspace (`pwd`, `ls -la`, and relevant files) with `shell_exec` (`block=True`).
+2. Plan concisely before calling tools; avoid redundant or unverified edits.
+3. After every `shell_write_content_to_file`, immediately execute and test the script/output with `shell_exec` (`block=True`) before modifying it again.
+4. Check all requirements from the task instruction (exact file paths, formats, permissions, edge cases, and non-empty outputs).
+5. Once your verification checks confirm the task is completely solved, stop calling tools and provide a brief final summary.
+"""
+
+
+def build_clean_developer_prompt(
+    *,
+    current_date: str,
+    system: str,
+    machine: str,
+    non_think_mode: bool = True,
+) -> str:
+    """Build a concise, tool-accurate system prompt without legacy CAMEL artifacts."""
+    prompt = _CLEAN_TERMINAL_SYSTEM_PROMPT.format(
+        current_date=current_date,
+        system=system,
+        machine=machine,
+    ).strip()
+    if non_think_mode:
+        prompt = f"{prompt}\n/no_think"
+    return prompt
+
+
 class CamelHarborOptions(AgentOptions):
     """Typed options for :class:`CamelHarborAgent`."""
 
@@ -189,6 +229,9 @@ class CamelHarborOptions(AgentOptions):
         default=None, description="Optional LLM kwargs (e.g. api_key)."
     )
     temperature: float | None = Field(default=1.0, description="Sampling temperature.")
+    top_p: float | None = Field(
+        default=None, description="Optional nucleus sampling top_p."
+    )
     max_tokens_per_turn: int = Field(
         default=1024, description="Maximum completion tokens per LLM turn."
     )
@@ -206,6 +249,13 @@ class CamelHarborOptions(AgentOptions):
     )
     request_timeout_sec: float = Field(
         default=300.0, description="Per-request HTTP timeout to AReaL proxy."
+    )
+    prompt_style: str = Field(
+        default="legacy_camel",
+        description=(
+            "System prompt variant: 'legacy_camel' matches examples/terminal_bench "
+            "byte-for-byte; 'clean' removes legacy shell_view/block=False/diverse-tool traps."
+        ),
     )
     non_think_mode: bool = Field(
         default=True, description="Append /no_think to system prompt (matches SETA)."
@@ -344,15 +394,29 @@ class CamelHarborAgent(BaseAgent):
         return str(base_url).rstrip("/"), str(api_key)
 
     def build_initial_messages(self, instruction: str) -> list[dict[str, Any]]:
-        """Construct system + user messages matching ``CamelTerminalAgent``."""
+        """Construct system + user messages according to ``prompt_style``."""
         date_str = self.options.fixed_date or str(datetime.date.today())
-        system_prompt = get_developer_agent_prompt(
-            current_date=date_str,
-            system="Linux (in Docker)",
-            machine=self.options.machine,
-            is_workforce=False,
-            non_think_mode=self.options.non_think_mode,
-        )
+        style = (self.options.prompt_style or "legacy_camel").strip().lower()
+        if style == "clean":
+            system_prompt = build_clean_developer_prompt(
+                current_date=date_str,
+                system="Linux (in Docker)",
+                machine=self.options.machine,
+                non_think_mode=self.options.non_think_mode,
+            )
+        elif style == "legacy_camel":
+            system_prompt = get_developer_agent_prompt(
+                current_date=date_str,
+                system="Linux (in Docker)",
+                machine=self.options.machine,
+                is_workforce=False,
+                non_think_mode=self.options.non_think_mode,
+            )
+        else:
+            raise ValueError(
+                f"Unsupported CamelHarborAgent prompt_style {self.options.prompt_style!r}; "
+                "expected 'legacy_camel' or 'clean'."
+            )
         task_name = (
             self.options.task_name
             or (self.session_id.split("__", 1)[0] if self.session_id else None)
@@ -534,6 +598,8 @@ class CamelHarborAgent(BaseAgent):
                 }
                 if self.options.temperature is not None:
                     payload["temperature"] = self.options.temperature
+                if self.options.top_p is not None:
+                    payload["top_p"] = self.options.top_p
 
                 resp = await client.post(
                     endpoint,

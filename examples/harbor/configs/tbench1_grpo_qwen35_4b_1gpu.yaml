@@ -3,9 +3,15 @@ trial_name: trial0
 
 seed: 1
 enable_offload: false
-total_train_epochs: 200
-total_train_steps: 10
+total_train_epochs: 20
+total_train_steps: 50
 tokenizer_path: ${actor.path}
+
+# TMin / DAPO-style dynamic group filtering: skip zero-variance groups
+# (all-pass, all-fail, or constant partial reward) so every PPO step trains
+# only on groups with real positive/negative contrast.
+should_accept_fn: examples.harbor.workflow.filter_mixed_reward_group
+should_accept_kwargs: {}
 
 cluster:
   n_nodes: 1
@@ -19,31 +25,35 @@ scheduler:
   type: local
 
 harbor:
-  # Migrated Terminal-Bench 1.0 easy Harbor task directory + Parquet manifest.
-  # Override both paths on CLI to match your local dataset staging directory.
-  dataset_source: path/to/harbor_tb1_easy
+  # Disjoint train and fixed held-out eval Harbor task directories.
+  # Override both paths on CLI (e.g. non-core TB 1.0 tasks for train,
+  # terminal-bench-core==0.1.1 tasks for eval).
+  dataset_source: path/to/harbor_tb1_train
   eval_dataset_source: ""
   source_type: local
-  manifest_parquet: path/to/tbench-selected-tasks-easy.parquet
+  manifest_parquet: ""
   manifest_task_column: task_name
   min_train_items: 0
 
-  # Host-side CamelHarborAgent with 4 persistent shell/tmux tools
+  # Host-side CamelHarborAgent with clean tool-accurate system prompt
   agent_name: camel-harbor-agent
   agent_import_path: examples.harbor.camel_harbor_agent:CamelHarborAgent
   model_name: openai/default
   model_api_format: openai_chat_completions
   agent_kwargs:
-    max_tokens_per_turn: 2048
+    prompt_style: clean
+    max_tokens_per_turn: 4096
     max_total_tokens: 19000
-    max_iteration: 15
+    max_iteration: 30
     max_parse_errors: 3
-    command_timeout_sec: 20.0
+    command_timeout_sec: 60.0
     request_timeout_sec: 300.0
     non_think_mode: true
     machine: x86_64
 
-  # Dense pass_ratio + binary all_passed verifier
+  # Verifier logs both dense pass_ratio and exact binary all_passed;
+  # train directly on exact Terminal-Bench pass@1 (all_passed) so partial
+  # existence/format checks cannot reward broken outputs.
   verifier_import_path: examples.harbor.tb1_pass_ratio_verifier:TB1PassRatioVerifier
   verifier_kwargs:
     parser_name: pytest
@@ -53,17 +63,30 @@ harbor:
   delete_environment: true
   prebuild_images: false
   prebuild_concurrency: 4
-  max_concurrent_trials: 8
-  trial_timeout_sec: 450.0
+  max_concurrent_trials: 12
+  trial_timeout_sec: 600.0
   keep_trial_artifacts: failed
-  reward_key: reward
+  reward_key: all_passed
   reward_weights: {}
   agent_timeout_as_zero: true
 
 gconfig:
-  n_samples: 4
+  # 4 tasks x 8 rollouts = 32 accepted rollouts per update (matches TVCache batch scale
+  # and boosts mixed-outcome hit rate under dynamic filtering on 1x H100).
+  n_samples: 8
   min_new_tokens: 0
-  max_new_tokens: 2048
+  max_new_tokens: 4096
+  max_tokens: 20480
+  greedy: false
+  temperature: 1.0
+  top_p: 1.0
+
+eval_gconfig:
+  # Fixed held-out evaluation with 3 repeats per task to measure pass@1 +/- SE
+  # at update 0 and periodically throughout training (mirrors TMin eval protocol).
+  n_samples: 3
+  min_new_tokens: 0
+  max_new_tokens: 4096
   max_tokens: 20480
   greedy: false
   temperature: 1.0
@@ -104,12 +127,12 @@ rollout:
     session_timeout_seconds: 3600
 
 actor:
-  # Tuned Dr. GRPO / DAPO hyperparameters for Qwen/Qwen3.5-4B hybrid GDN:
-  # - lr=1.0e-6 (conservative for Qwen3.5 GDN + long-horizon tool calls)
-  # - DAPO Clip-Higher (0.2 / 0.28) to preserve entropy without destructive steps
-  # - Dr. GRPO group mean-centering (std_level=null) so constant-baseline tasks
-  #   yield exact 0.0 advantage without small-group std division bias
-  # - PyTorch FSDP2 CPU param offload + per-layer FP32 AdamW streaming fits
+  # Literature-aligned Dr. GRPO + DAPO Clip-Higher settings for Qwen/Qwen3.5-4B:
+  # - lr=1.0e-6, weight_decay=0.01 (Zhu et al. & TMin Table 4)
+  # - Explicit warmup_steps=5 (avoids total_train_epochs * steps_per_epoch warmup inflation)
+  # - DAPO Clip-Higher (0.2 / 0.28) + token rejection sampling [0.5, 5.0]
+  # - Dr. GRPO group mean-only centering (std_level=null, adv_norm=null)
+  # - PyTorch FSDP2 CPU param offload + per-layer FP32 Adam streaming fits
   #   cleanly alongside SGLang on 1x 80 GB GPU with enable_offload=false.
   backend: "fsdp:d1p1t1"
   experiment_name: ${experiment_name}
@@ -136,7 +159,7 @@ actor:
     eps: 1e-8
     lr_scheduler_type: constant
     gradient_clipping: 1.0
-    warmup_steps_proportion: 0.1
+    warmup_steps: 5
   eps_clip: 0.2
   eps_clip_higher: 0.28
   temperature: ${gconfig.temperature}
@@ -205,7 +228,7 @@ saver:
   experiment_name: ${experiment_name}
   trial_name: ${trial_name}
   fileroot: ${cluster.fileroot}
-  freq_epochs: 1
+  freq_epochs: null
   freq_steps: 10
   freq_secs: null
 
@@ -222,8 +245,9 @@ evaluator:
   experiment_name: ${experiment_name}
   trial_name: ${trial_name}
   fileroot: ${cluster.fileroot}
+  eval_before_train: true
   freq_epochs: null
-  freq_steps: null
+  freq_steps: 10
   freq_secs: null
 
 stats_logger:

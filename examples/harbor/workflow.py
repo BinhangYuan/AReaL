@@ -25,6 +25,7 @@ import socket
 import tempfile
 import time
 import uuid
+import weakref
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -500,6 +501,15 @@ def _filter_agent_kwargs(
     ):
         merged["temperature"] = float(gen_args["temperature"])
 
+    # Forward nucleus sampling top_p only if the Harbor agent's options schema accepts it.
+    if (
+        "top_p" in gen_args
+        and gen_args["top_p"] is not None
+        and "top_p" not in merged
+        and "top_p" in model_fields
+    ):
+        merged["top_p"] = float(gen_args["top_p"])
+
     # Forward per-turn max_completion_tokens for agents that do not expose
     # max_tokens_per_turn (e.g. Terminus2 via llm_kwargs["max_tokens"], or
     # MiniSweAgent via options.max_tokens).
@@ -569,6 +579,58 @@ def _record_stats_safe(metrics: Mapping[str, float]) -> None:
         return
 
 
+def filter_mixed_reward_group(
+    sample: Mapping[str, Any],
+    *,
+    min_reward_spread: float = 1e-6,
+) -> bool:
+    """Dynamic rollout filter keeping only groups with mixed reward outcomes.
+
+    Mirrors DAPO / TMin dynamic sampling: skips groups where every rollout in the
+    group achieved the same reward (all-fail, all-pass, or constant partial score),
+    which would otherwise yield exact zero advantage under Dr. GRPO group
+    mean-centering. Compatible with AReaL's ``should_accept_fn`` hook.
+    """
+    raw_rewards = sample.get("original_rewards")
+    if raw_rewards is None:
+        raw_rewards = sample.get("rewards")
+    if raw_rewards is None:
+        raise ValueError(
+            "Dynamic group filter requires 'rewards' or 'original_rewards'."
+        )
+
+    if hasattr(raw_rewards, "detach"):
+        values = [float(v) for v in raw_rewards.detach().reshape(-1).tolist()]
+    elif isinstance(raw_rewards, (list, tuple)):
+        values = [float(v) for v in raw_rewards]
+    else:
+        values = [float(raw_rewards)]
+
+    if not values or any(not math.isfinite(v) for v in values):
+        raise ValueError(
+            f"Dynamic group filter requires non-empty finite rewards, got {values!r}."
+        )
+
+    spread = max(values) - min(values)
+    accept = spread > float(min_reward_spread)
+    all_pass = all(v >= 1.0 - 1e-3 for v in values)
+    all_fail = all(v <= 1e-6 for v in values)
+
+    try:
+        from areal.utils import stats_tracker
+
+        tracker = stats_tracker.get("rollout")
+        tracker.scalar(
+            harbor_filter_rejected_zero_var=int(not accept),
+            harbor_filter_rejected_all_pass=int(not accept and all_pass),
+            harbor_filter_rejected_all_fail=int(not accept and all_fail),
+        )
+    except Exception:
+        pass
+
+    return accept
+
+
 class HarborAgentWorkflow:
     """AReaL proxy-mode agent workflow backed by Harbor ``Trial`` execution.
 
@@ -576,6 +638,10 @@ class HarborAgentWorkflow:
     class automatically in ``OpenAIProxyWorkflow`` (and ``GroupedRolloutWorkflow``
     when ``gconfig.n_samples > 1``).
     """
+
+    _LOOP_SEMAPHORES: weakref.WeakKeyDictionary[
+        asyncio.AbstractEventLoop, dict[int, asyncio.Semaphore]
+    ] = weakref.WeakKeyDictionary()
 
     def __init__(
         self,
@@ -591,13 +657,20 @@ class HarborAgentWorkflow:
         self._agent_meta_cache: tuple[bool, type[Any] | None] | None = None
 
     def _get_semaphore(self) -> asyncio.Semaphore:
+        """Return a loop-wide semaphore enforcing ``max_concurrent_trials`` across groups."""
         loop = asyncio.get_running_loop()
-        if self._semaphore is None or self._semaphore_loop is not loop:
-            self._semaphore = asyncio.Semaphore(
-                self.harbor_config.max_concurrent_trials
-            )
-            self._semaphore_loop = loop
-        return self._semaphore
+        limit = int(self.harbor_config.max_concurrent_trials)
+        per_loop = self._LOOP_SEMAPHORES.get(loop)
+        if per_loop is None:
+            per_loop = {}
+            self._LOOP_SEMAPHORES[loop] = per_loop
+        sem = per_loop.get(limit)
+        if sem is None:
+            sem = asyncio.Semaphore(limit)
+            per_loop[limit] = sem
+        self._semaphore = sem
+        self._semaphore_loop = loop
+        return sem
 
     def _get_agent_meta(self) -> tuple[bool, type[Any] | None]:
         if self._agent_meta_cache is None:

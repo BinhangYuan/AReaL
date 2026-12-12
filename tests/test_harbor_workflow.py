@@ -2270,6 +2270,145 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(httpx.HTTPStatusError):
                     await agent.run("Do task", DummyEnv(), ctx2)  # type: ignore[arg-type]
 
+    def test_filter_mixed_reward_group_and_tbench1_grpo_config(self) -> None:
+        from examples.harbor.workflow import filter_mixed_reward_group
+
+        self.assertTrue(filter_mixed_reward_group({"rewards": [1.0, 0.0, 1.0, 0.0]}))
+        self.assertTrue(
+            filter_mixed_reward_group({"original_rewards": [0.0, 0.667, 1.0, 0.0]})
+        )
+        self.assertFalse(filter_mixed_reward_group({"rewards": [0.0, 0.0, 0.0, 0.0]}))
+        self.assertFalse(filter_mixed_reward_group({"rewards": [1.0, 1.0, 1.0, 1.0]}))
+        self.assertFalse(filter_mixed_reward_group({"rewards": [0.5, 0.5, 0.5, 0.5]}))
+        with self.assertRaises(ValueError):
+            filter_mixed_reward_group({"rewards": [float("nan"), 1.0]})
+
+        try:
+            import yaml
+        except ImportError:
+            return
+        cfg_path = (
+            Path(__file__).resolve().parents[1]
+            / "examples"
+            / "harbor"
+            / "configs"
+            / "tbench1_grpo_qwen35_4b_1gpu.yaml"
+        )
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            cfg["should_accept_fn"],
+            "examples.harbor.workflow.filter_mixed_reward_group",
+        )
+        self.assertEqual(cfg["actor"]["optimizer"]["warmup_steps"], 5)
+        self.assertNotIn("warmup_steps_proportion", cfg["actor"]["optimizer"])
+        self.assertEqual(cfg["harbor"]["agent_kwargs"]["prompt_style"], "clean")
+        self.assertEqual(cfg["harbor"]["reward_key"], "all_passed")
+        self.assertTrue(cfg["evaluator"]["eval_before_train"])
+        self.assertEqual(cfg["eval_gconfig"]["n_samples"], 3)
+
+    @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
+    def test_camel_harbor_agent_clean_prompt_and_top_p(self) -> None:
+        from examples.harbor.camel_harbor_agent import CamelHarborAgent
+        from examples.harbor.workflow import _filter_agent_kwargs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp) / "agent_clean"
+            logs_dir.mkdir()
+            agent = CamelHarborAgent(
+                logs_dir=logs_dir,
+                model_name="openai/default",
+                prompt_style="clean",
+                non_think_mode=False,
+                top_p=0.95,
+            )
+            msgs = agent.build_initial_messages("Solve task")
+            sys_prompt = msgs[0]["content"]
+            self.assertNotIn("diverse tools", sys_prompt)
+            self.assertNotIn("shell_kill_process", sys_prompt)
+            self.assertNotIn("/no_think", sys_prompt)
+            self.assertIn("block=True", sys_prompt)
+            self.assertEqual(agent.options.top_p, 0.95)
+
+        merged = _filter_agent_kwargs(
+            CamelHarborAgent,
+            {"prompt_style": "clean"},
+            gen_args={"temperature": 1.0, "top_p": 1.0, "max_completion_tokens": 4096},
+            agent_name="camel-harbor-agent",
+            task_id="heterogeneous-dates",
+        )
+        self.assertEqual(merged["top_p"], 1.0)
+        self.assertEqual(merged["temperature"], 1.0)
+
+    def test_harbor_workflow_shares_semaphore_across_instances(self) -> None:
+        from examples.harbor.workflow import HarborAgentWorkflow
+
+        async def _check() -> None:
+            w1 = HarborAgentWorkflow(harbor_config={"max_concurrent_trials": 3})
+            w2 = HarborAgentWorkflow(harbor_config={"max_concurrent_trials": 3})
+            w3 = HarborAgentWorkflow(harbor_config={"max_concurrent_trials": 5})
+            self.assertIs(w1._get_semaphore(), w2._get_semaphore())
+            self.assertIsNot(w1._get_semaphore(), w3._get_semaphore())
+
+        asyncio.run(_check())
+
+    def test_compare_tbench_alignment_eval_rollout_summary(self) -> None:
+        from examples.harbor.scripts.compare_tbench_alignment import (
+            audit_rollouts,
+            summarize_eval_rollouts,
+            write_audit_outputs,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            eval_root = Path(tmp) / "eval-rollout"
+            for upd, scores in ((0, [1.0, 0.0, 0.0]), (5, [1.0, 1.0, 0.0])):
+                vdir = eval_root / str(upd)
+                vdir.mkdir(parents=True)
+                rows = [
+                    json.dumps(
+                        {
+                            "task_id": 0,
+                            "reward": s,
+                            "prompt_len": 100,
+                            "seqlen": 200,
+                            "completion": "ok",
+                            "segments": [{"role": "gen", "text": "ok"}],
+                            "metadata": {
+                                "harbor_task_id": "t0",
+                                "harbor_rewards": {"all_passed": s, "pass_ratio": s},
+                            },
+                        }
+                    )
+                    for s in scores
+                ]
+                (vdir / "0.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+            ckpts = summarize_eval_rollouts(eval_root)
+            self.assertEqual([c["update"] for c in ckpts], [0, 5])
+            self.assertAlmostEqual(ckpts[0]["mean_pass1"], 1.0 / 3.0, places=4)
+            self.assertAlmostEqual(ckpts[1]["mean_pass1"], 2.0 / 3.0, places=4)
+            self.assertGreater(ckpts[0]["se_pass1"], 0.0)
+
+            summary = audit_rollouts(
+                [
+                    {
+                        "_version_dir": 0,
+                        "task_id": 1,
+                        "reward": 1.0,
+                        "prompt_len": 10,
+                        "seqlen": 30,
+                        "completion": "done",
+                        "metadata": {
+                            "harbor_rewards": {"all_passed": 1.0, "pass_ratio": 1.0}
+                        },
+                    }
+                ],
+                expected_min_versions=1,
+                eval_checkpoints=ckpts,
+            )
+            written = write_audit_outputs(summary, Path(tmp) / "out", plot_curve=False)
+            self.assertIn("eval_metrics_csv", written)
+            self.assertTrue(Path(written["eval_metrics_csv"]).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

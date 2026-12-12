@@ -88,7 +88,8 @@ def parse_main_log_step_metrics(main_log_path: str | Path) -> list[dict[str, flo
     if not path.is_file():
         return []
     text = path.read_text(encoding="utf-8", errors="replace")
-    blocks = re.split(r"Train step \d+/\d+ done\.", text)
+    # Ignore Train step 0/N blocks emitted by eval_before_train (no PPO update).
+    blocks = re.split(r"Train step [1-9]\d*/\d+ done\.", text)
     step_metrics: list[dict[str, float]] = []
     patterns = {
         "kl_div_dual_avg": r"kl_div_dual/avg\s*│\s*([0-9.eE+-]+)",
@@ -288,11 +289,102 @@ def load_harbor_trial_rewards(trials_dir: str | Path) -> list[dict[str, Any]]:
     return found
 
 
+def summarize_eval_rollouts(eval_rollout_dir: str | Path) -> list[dict[str, Any]]:
+    """Aggregate held-out ``eval-rollout/<version>/*.jsonl`` into pass@1 ± SE per update."""
+    root = Path(eval_rollout_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Eval rollout directory does not exist: {root}")
+
+    checkpoints: list[dict[str, Any]] = []
+    version_dirs = sorted(
+        (d for d in root.iterdir() if d.is_dir() and d.name.isdigit()),
+        key=lambda d: int(d.name),
+    )
+    for vdir in version_dirs:
+        v = int(vdir.name)
+        by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        all_rows: list[dict[str, Any]] = []
+        for jf in sorted(vdir.glob("*.jsonl")):
+            with jf.open(encoding="utf-8") as f:
+                for line in f:
+                    text = line.strip()
+                    if not text:
+                        continue
+                    rec = json.loads(text)
+                    meta = rec.get("metadata") or {}
+                    tname = str(
+                        meta.get("harbor_task_id") or rec.get("task_id") or jf.stem
+                    )
+                    by_task[tname].append(rec)
+                    all_rows.append(rec)
+        if not all_rows:
+            continue
+
+        max_k = max(len(rs) for rs in by_task.values())
+        repeat_means: list[float] = []
+        for k in range(max_k):
+            vals = []
+            for _, rs in sorted(by_task.items()):
+                if k < len(rs):
+                    hrew = (rs[k].get("metadata") or {}).get("harbor_rewards") or {}
+                    ap = float(hrew.get("all_passed", rs[k].get("reward", 0.0)))
+                    vals.append(1.0 if ap >= 1.0 - 1e-6 else 0.0)
+            if vals:
+                repeat_means.append(sum(vals) / len(vals))
+
+        mean_pass1 = sum(repeat_means) / len(repeat_means) if repeat_means else 0.0
+        if len(repeat_means) > 1:
+            var = sum((x - mean_pass1) ** 2 for x in repeat_means) / (
+                len(repeat_means) - 1
+            )
+            se_pass1 = math.sqrt(var / len(repeat_means))
+        else:
+            se_pass1 = 0.0
+
+        pass_ratios = [
+            float(
+                ((r.get("metadata") or {}).get("harbor_rewards") or {}).get(
+                    "pass_ratio", r.get("reward", 0.0)
+                )
+            )
+            for r in all_rows
+        ]
+        turns = [
+            sum(
+                1
+                for s in (r.get("segments") or [])
+                if isinstance(s, dict) and s.get("role") == "gen"
+            )
+            for r in all_rows
+        ]
+        per_task = {
+            tname: (
+                f"{sum(1 for r in rs if float(((r.get('metadata') or {}).get('harbor_rewards') or {}).get('all_passed', r.get('reward', 0.0))) >= 1.0 - 1e-6)}/{len(rs)}"
+            )
+            for tname, rs in sorted(by_task.items())
+        }
+        checkpoints.append(
+            {
+                "update": v,
+                "n_tasks": len(by_task),
+                "n_rollouts": len(all_rows),
+                "repeat_pass1": [round(x, 6) for x in repeat_means],
+                "mean_pass1": round(mean_pass1, 6),
+                "se_pass1": round(se_pass1, 6),
+                "mean_pass_ratio": round(sum(pass_ratios) / len(pass_ratios), 6),
+                "mean_turns": round(sum(turns) / len(turns), 2) if turns else 1.0,
+                "per_task": per_task,
+            }
+        )
+    return checkpoints
+
+
 def audit_rollouts(
     records: list[dict[str, Any]],
     *,
     expected_min_versions: int = 1,
     main_log_metrics: list[dict[str, float]] | None = None,
+    eval_checkpoints: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate rollout integrity, aggregate per-version stats, and detect RL collapse."""
     if not records:
@@ -384,6 +476,17 @@ def audit_rollouts(
                 malformed_tool_rows += 1
 
         mean_reward = sum(valid_rewards) / len(valid_rewards) if valid_rewards else 0.0
+        pass_ratio_vals = [
+            float(hrew["pass_ratio"])
+            for r in rows
+            for hrew in [(r.get("metadata") or {}).get("harbor_rewards") or {}]
+            if "pass_ratio" in hrew and math.isfinite(float(hrew["pass_ratio"]))
+        ]
+        mean_pass_ratio = (
+            sum(pass_ratio_vals) / len(pass_ratio_vals)
+            if pass_ratio_vals
+            else mean_reward
+        )
         full_pass_rate = (
             sum(1 for x in valid_rewards if x >= 1.0) / len(valid_rewards)
             if valid_rewards
@@ -394,6 +497,7 @@ def audit_rollouts(
             "num_records": len(rows),
             "unique_task_ids": len({r.get("task_id") for r in rows}),
             "mean_reward": round(mean_reward, 6),
+            "mean_pass_ratio": round(mean_pass_ratio, 6),
             "full_pass_rate": round(full_pass_rate, 6),
             "mean_prompt_len": round(sum(prompt_lens) / len(prompt_lens), 2),
             "mean_completion_len": round(sum(comp_lens) / len(comp_lens), 2),
@@ -416,7 +520,7 @@ def audit_rollouts(
         per_version.append(row_entry)
 
     collapse_warnings = detect_collapse_warnings(per_version)
-    return {
+    result: dict[str, Any] = {
         "passed": len(errors) == 0,
         "errors": errors,
         "collapse_warnings": collapse_warnings,
@@ -427,6 +531,9 @@ def audit_rollouts(
         "zero_completion_rows": zero_completion_rows,
         "per_version": per_version,
     }
+    if eval_checkpoints:
+        result["eval_checkpoints"] = eval_checkpoints
+    return result
 
 
 def write_audit_outputs(
@@ -451,6 +558,7 @@ def write_audit_outputs(
         "num_records",
         "unique_task_ids",
         "mean_reward",
+        "mean_pass_ratio",
         "full_pass_rate",
         "mean_prompt_len",
         "mean_completion_len",
@@ -469,6 +577,25 @@ def write_audit_outputs(
             writer.writerow({k: row.get(k, "") for k in fieldnames})
     written["metrics_csv"] = str(csv_path)
 
+    eval_ckpts = summary.get("eval_checkpoints") or []
+    if eval_ckpts:
+        eval_csv = out / "eval_metrics.csv"
+        eval_fields = [
+            "update",
+            "n_tasks",
+            "n_rollouts",
+            "mean_pass1",
+            "se_pass1",
+            "mean_pass_ratio",
+            "mean_turns",
+        ]
+        with eval_csv.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=eval_fields)
+            writer.writeheader()
+            for ck in eval_ckpts:
+                writer.writerow({k: ck.get(k, "") for k in eval_fields})
+        written["eval_metrics_csv"] = str(eval_csv)
+
     if plot_curve and rows:
         try:
             import matplotlib
@@ -477,7 +604,7 @@ def write_audit_outputs(
             import matplotlib.pyplot as plt
 
             xs = [r["version"] for r in rows]
-            ys = [r["mean_reward"] for r in rows]
+            ys = [r.get("mean_pass_ratio", r["mean_reward"]) for r in rows]
             passes = [r["full_pass_rate"] for r in rows]
             turns = [float(r.get("mean_turns") or 1.0) for r in rows]
             degen = [
@@ -493,36 +620,87 @@ def write_audit_outputs(
                 if "version" in w
             }
             upper_y = max(
-                1.05, max(max(ys, default=0.0), max(passes, default=0.0)) * 1.1
+                1.08, max(max(ys, default=0.0), max(passes, default=0.0)) * 1.15
             )
 
-            fig, (ax1, ax2) = plt.subplots(
-                2,
-                1,
-                figsize=(8.5, 6.8),
-                sharex=True,
-                gridspec_kw={"height_ratios": [1.3, 1.0]},
-            )
+            if eval_ckpts:
+                fig, (ax0, ax1, ax2) = plt.subplots(
+                    3,
+                    1,
+                    figsize=(9.5, 9.4),
+                    sharex=True,
+                    gridspec_kw={"height_ratios": [1.25, 1.15, 0.95]},
+                )
+                ex = [c["update"] for c in eval_ckpts]
+                ep1 = [c["mean_pass1"] for c in eval_ckpts]
+                ese = [c["se_pass1"] for c in eval_ckpts]
+                epr = [c["mean_pass_ratio"] for c in eval_ckpts]
+                ax0.errorbar(
+                    ex,
+                    ep1,
+                    yerr=ese,
+                    marker="o",
+                    capsize=4,
+                    linewidth=2.2,
+                    color="tab:blue",
+                    label="Held-out pass@1 (± SE across 3 repeats)",
+                )
+                ax0.plot(
+                    ex,
+                    epr,
+                    marker="D",
+                    linestyle="--",
+                    linewidth=1.8,
+                    color="tab:orange",
+                    label="Held-out mean pass_ratio",
+                )
+                for x_val, y_val, se_val in zip(ex, ep1, ese):
+                    ax0.annotate(
+                        f"{y_val * 100:.1f}%",
+                        (x_val, max(0.04, y_val - se_val - 0.065)),
+                        ha="center",
+                        fontsize=8.5,
+                        color="tab:blue",
+                        fontweight="bold",
+                    )
+                ax0.set_ylabel("Held-Out Eval Score")
+                ax0.set_ylim(0.0, 1.08)
+                ax0.set_title(
+                    "AReaL + Harbor Dr. GRPO: Fixed Held-Out Core Eval & Training Audit"
+                )
+                ax0.grid(True, alpha=0.3)
+                ax0.legend(loc="upper right")
+            else:
+                fig, (ax1, ax2) = plt.subplots(
+                    2,
+                    1,
+                    figsize=(8.5, 6.8),
+                    sharex=True,
+                    gridspec_kw={"height_ratios": [1.3, 1.0]},
+                )
+
             ax1.plot(
                 xs,
                 ys,
                 marker="o",
-                label="Mean episode pass_ratio (dense test pass fraction)",
-                linewidth=2,
+                label="Train mean pass_ratio (dense test pass fraction)",
+                linewidth=1.9,
             )
             ax1.plot(
                 xs,
                 passes,
                 marker="s",
                 linestyle="--",
-                label="Full-pass solve rate (all tests passed, reward >= 1.0)",
+                label="Train full-pass solve rate (all_passed = 1.0)",
+                linewidth=1.6,
             )
             for cv in sorted(collapse_versions):
                 ax1.axvspan(cv - 0.35, cv + 0.35, color="red", alpha=0.12)
                 ax2.axvspan(cv - 0.35, cv + 0.35, color="red", alpha=0.12)
-            ax1.set_ylabel("Episode Reward / Pass Rate")
+            ax1.set_ylabel("Train Reward / Pass Rate")
             ax1.set_ylim(0.0, upper_y)
-            ax1.set_title("AReaL + Harbor Terminal-Bench Training Mini-Batch Audit")
+            if not eval_ckpts:
+                ax1.set_title("AReaL + Harbor Terminal-Bench Training Mini-Batch Audit")
             ax1.grid(True, alpha=0.3)
             ax1.legend(loc="upper right")
 
@@ -534,9 +712,9 @@ def write_audit_outputs(
                 linewidth=1.8,
                 label="Mean turns / episode",
             )
-            ax2.set_xlabel("Policy Version / Step")
+            ax2.set_xlabel("Policy Version / RL Update")
             ax2.set_ylabel("Mean Turns", color="tab:green")
-            ax2.set_ylim(0.0, max(21.0, max(turns, default=1.0) * 1.4))
+            ax2.set_ylim(0.0, max(21.0, max(turns, default=1.0) * 1.45))
             ax2.grid(True, alpha=0.3)
 
             ax2_r = ax2.twinx()
@@ -592,6 +770,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Minimum number of policy versions required for pass status.",
     )
     parser.add_argument(
+        "--eval-rollout-dir",
+        default="",
+        help="Optional path to AReaL eval-rollout dump dir for held-out pass@1 +/- SE.",
+    )
+    parser.add_argument(
         "--main-log",
         default="",
         help="Optional path to AReaL main.log for entropy/KL/grad_norm collapse checks.",
@@ -610,10 +793,16 @@ def main(argv: list[str] | None = None) -> int:
     main_log_metrics = (
         parse_main_log_step_metrics(args.main_log) if args.main_log else None
     )
+    eval_checkpoints = (
+        summarize_eval_rollouts(args.eval_rollout_dir)
+        if args.eval_rollout_dir
+        else None
+    )
     summary = audit_rollouts(
         records,
         expected_min_versions=args.expected_min_versions,
         main_log_metrics=main_log_metrics,
+        eval_checkpoints=eval_checkpoints,
     )
     if args.trials_dir:
         trial_rewards = load_harbor_trial_rewards(args.trials_dir)
