@@ -9,6 +9,7 @@ import secrets
 import sys
 import warnings
 from dataclasses import asdict
+from pathlib import Path
 
 from examples.harbor.dataset import (
     build_hf_dataset,
@@ -83,9 +84,14 @@ def main(args: list[str]) -> None:
         config.valid_dataset.path if config.valid_dataset is not None else ""
     )
     if eval_source:
+        eval_source_type = (
+            "local"
+            if Path(eval_source).expanduser().exists()
+            else harbor_cfg.source_type
+        )
         eval_records = load_harbor_task_records(
             eval_source,
-            source_type=harbor_cfg.source_type,
+            source_type=eval_source_type,
             cache_dir=harbor_cfg.registry_cache_dir or None,
         )
     elif harbor_cfg.val_split_ratio > 0.0:

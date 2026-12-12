@@ -487,10 +487,21 @@ def audit_rollouts(
             if pass_ratio_vals
             else mean_reward
         )
-        full_pass_rate = (
-            sum(1 for x in valid_rewards if x >= 1.0) / len(valid_rewards)
-            if valid_rewards
+        full_pass_flags = [
+            1.0
+            if float(
+                ((r.get("metadata") or {}).get("harbor_rewards") or {}).get(
+                    "all_passed", r["reward"]
+                )
+            )
+            >= 1.0 - 1e-6
             else 0.0
+            for r in rows
+            if isinstance(r.get("reward"), (int, float))
+            and math.isfinite(float(r["reward"]))
+        ]
+        full_pass_rate = (
+            sum(full_pass_flags) / len(full_pass_flags) if full_pass_flags else 0.0
         )
         row_entry: dict[str, Any] = {
             "version": v,
@@ -569,6 +580,8 @@ def write_audit_outputs(
         "kl_div_dual_avg",
         "behave_imp_weight_avg",
         "grad_norm",
+        "clip_ratio_avg",
+        "rs_filtered_fraction",
     ]
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)

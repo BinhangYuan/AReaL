@@ -4,7 +4,7 @@ trial_name: trial0
 seed: 1
 enable_offload: false
 total_train_epochs: 20
-total_train_steps: 50
+total_train_steps: 25
 tokenizer_path: ${actor.path}
 
 # TMin / DAPO-style dynamic group filtering: skip zero-variance groups
@@ -229,7 +229,7 @@ saver:
   trial_name: ${trial_name}
   fileroot: ${cluster.fileroot}
   freq_epochs: null
-  freq_steps: 10
+  freq_steps: 5
   freq_secs: null
 
 recover:
@@ -247,7 +247,7 @@ evaluator:
   fileroot: ${cluster.fileroot}
   eval_before_train: true
   freq_epochs: null
-  freq_steps: 10
+  freq_steps: 5
   freq_secs: null
 
 stats_logger:

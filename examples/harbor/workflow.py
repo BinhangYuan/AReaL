@@ -352,8 +352,9 @@ def validate_harbor_runtime_config(
         and env_norm not in LOCAL_CONTAINER_ENVIRONMENTS
         and not harbor_cfg.proxy_public_base_url
     ):
+        agent_label = harbor_cfg.agent_import_path or harbor_cfg.agent_name
         raise ValueError(
-            f"Harbor agent {harbor_cfg.agent_name!r} runs inside the remote "
+            f"Harbor agent {agent_label!r} runs inside the remote "
             f"{harbor_cfg.environment_type!r} sandbox (Tier 2b) and cannot reach "
             "a private/loopback AReaL ProxyRolloutServer. Set "
             "harbor.proxy_public_base_url to an externally reachable proxy URL, "
@@ -652,8 +653,6 @@ class HarborAgentWorkflow:
         self.harbor_config = _coerce_harbor_config(harbor_config)
         self.gen_args = dict(gen_args or {})
         self.trials_root = trials_root or self.harbor_config.trials_root
-        self._semaphore: asyncio.Semaphore | None = None
-        self._semaphore_loop: asyncio.AbstractEventLoop | None = None
         self._agent_meta_cache: tuple[bool, type[Any] | None] | None = None
 
     def _get_semaphore(self) -> asyncio.Semaphore:
@@ -668,8 +667,6 @@ class HarborAgentWorkflow:
         if sem is None:
             sem = asyncio.Semaphore(limit)
             per_loop[limit] = sem
-        self._semaphore = sem
-        self._semaphore_loop = loop
         return sem
 
     def _get_agent_meta(self) -> tuple[bool, type[Any] | None]:
@@ -722,7 +719,8 @@ class HarborAgentWorkflow:
             api_format=api_format,
             environment_type=self.harbor_config.environment_type,
             installed_agent=installed_agent,
-            agent_name=self.harbor_config.agent_name,
+            agent_name=self.harbor_config.agent_import_path
+            or self.harbor_config.agent_name,
             proxy_public_base_url=self.harbor_config.proxy_public_base_url,
             container_proxy_host=self.harbor_config.container_proxy_host,
         )

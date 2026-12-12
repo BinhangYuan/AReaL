@@ -344,11 +344,12 @@ frameworks and SDKs:
 
 - **Harbor Environments**: Train agents directly on
   [Harbor](https://github.com/harbor-framework/harbor) tasks, registries
-  (`terminal-bench@2.0`), multi-reward recipes, and container-installed agents
-  (`terminus-2`, `mini-swe-agent`, `claude-code`, `codex`) over Docker or cloud
-  sandboxes. See the
+  (`terminal-bench-sample@2.0`, `terminal-bench@2.0`), multi-reward recipes, and
+  container-installed agents (`terminus-2`, `mini-swe-agent`, `camel-harbor-agent`) over
+  Docker sandboxes. See the
   [Harbor RL example](https://github.com/areal-project/AReaL/tree/main/examples/harbor)
-  for single-GPU and multi-GPU configs.
+  for implementation details, validated single-GPU configs, and Terminal-Bench 1.0 RL
+  results.
 
 ## Online Mode
 

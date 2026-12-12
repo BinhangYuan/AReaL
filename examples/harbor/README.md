@@ -1,109 +1,243 @@
 # Harbor RL Training with AReaL
 
 Train language models on any [Harbor](https://github.com/harbor-framework/harbor) task
-or dataset (e.g. `terminal-bench@2.0`, `terminal-bench-sample@2.0`, `medagentbench@1.0`,
-or local `harbor-cookbook` recipes) using AReaL's asynchronous GRPO/PPO stack.
+or dataset (e.g. Terminal-Bench 1.0/2.0, `terminal-bench-sample@2.0`, or local
+`harbor-cookbook` recipes) using AReaL's proxy-based GRPO/PPO stack — with **zero edits
+to core `areal/`**.
 
-## Overview
+## RL Training Curve (`Qwen/Qwen3.5-4B` on Terminal-Bench 1.0, 1× H100)
 
-Rather than rewriting Harbor tasks, agents, or verifiers into an RL-specific gym format,
-this integration runs Harbor's production `Trial` and `Verifier` inside AReaL's
-**OpenAI/Anthropic proxy workflow** (`OpenAIProxyWorkflow`):
+A leakage-free 25-step Dr. GRPO run (`tbench1_grpo_qwen35_4b_1gpu.yaml`) trained on 41
+non-core Terminal-Bench 1.0 easy tasks with pure binary `all_passed` reward and
+evaluated every 5 updates on 10 strictly disjoint held-out `terminal-bench-core==0.1.1`
+tasks (3 independent repeats per checkpoint = 30 eval rollouts/checkpoint, `0` collapse
+warnings, `0` OOMs, `0` Docker subnet errors):
 
-- **1:1 eval/train parity**: The same Harbor task directory (`task.toml`,
-  `instruction.md`, `environment/`, `tests/test.sh`), skills, MCP servers, multi-step
-  definitions, and verifier used in `harbor run` execute during RL rollouts.
-- **Exact token-level tracking**: Every LLM request is routed through AReaL's
-  `ProxyRolloutServer` (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) with a
-  unique per-rollout session API key (`sk-sess-*`), capturing exact token IDs, sampling
-  logprobs, and policy weight versions without modifying agent code or mutating
-  `os.environ`.
-- **Resilient GRPO rollouts**: Harbor's typed exception hierarchy is mapped into AReaL's
-  failure-disposition hooks — model failures (context overflow, output length, safety
-  refusal, configurable `AgentTimeoutError`) receive reward `0.0`, while
-  sandbox/verifier/wall-clock infrastructure errors are cleanly rejected (`None`) so
-  they never corrupt group baselines.
+![AReaL + Harbor 25-step Dr. GRPO held-out core eval and training curve](harbor_tbench_reward.png)
 
-## Architecture
+- **Top panel (Held-Out Core Eval):** Fixed 10-task `terminal-bench-core==0.1.1`
+  `pass@1 ± SE` (blue, across 3 repeats) and dense `pass_ratio` (orange) at RL Updates
+  `0, 5, 10, 15, 20, 25`. Held-out `pass@1` improved from `40.0% ± 10.0 pp` (Update 0)
+  to a peak of **`56.7%`** (Updates 10 & 15) and finished at **`53.3% ± 6.7 pp`**
+  (Update 25, **`+13.3 pp`**), while held-out tasks solved (`≥1/3`) rose from `6/10` to
+  **`8/10`** and eval mean turns dropped monotonically (`22.80 → 19.53`).
+- **Middle panel (Training Mini-Batch Reward):** Per-version training `mean pass_ratio`
+  and `all_passed` full-pass solve rate across all `1,876` train rollouts (`v0–v24`).
+- **Bottom panel (Rollout Health):** Mean turns per episode (~15–23 turns, healthy
+  multi-step execution) and degenerate (repetitive or malformed `<tool_call>`) rollout
+  rate (`0–22%`, well below collapse thresholds).
+
+______________________________________________________________________
+
+## How It Works (Implementation Details)
+
+Rather than rewriting Harbor tasks, agents, or verifiers into a separate RL gym, this
+integration runs Harbor's production `Trial` and `Verifier` directly inside AReaL's
+**OpenAI/Anthropic proxy workflow** (`OpenAIProxyWorkflow`), preserving 1:1 train/eval
+parity while capturing exact token IDs and behavior logprobs.
+
+### End-to-End Architecture
 
 ```
-load_harbor_task_records / build_hf_dataset (dataset.py)
-  ──▶ PPOTrainer (FSDP2 / Megatron / Archon)
-           │
-     RolloutController (async + staleness control)
-           │
-     GroupedRolloutWorkflow (group_size = G)
-           │
-     OpenAIProxyWorkflow (inline mode)
-       ├──▶ ProxyRolloutServer (FastAPI) ◀──▶ SGLang / vLLM
-       └──▶ HarborAgentWorkflow.run(base_url, api_key)
-                 └──▶ Harbor Trial
-                        ├── Agent (Terminus2 / MiniSweAgent / ClaudeCode / CamelHarborAgent)
-                        ├── BaseEnvironment (Docker / Daytona / Modal / E2B)
-                        └── Verifier (reward.txt / reward.json / TB1PassRatioVerifier)
+train.py (HarborPPOConfig + fail-fast validate_harbor_runtime_config)
+  ├── dataset.py: discover_local_tasks / download_registry_tasks / load_manifest_ordered_tasks
+  │               + optional prebuild_docker_images ──▶ HF Dataset (train / valid)
+  └── PPOTrainer (FSDP2 actor + SGLang rollout engine, shared GPU 0 via disk weight sync)
+        │
+  RolloutController (async + max_head_offpolicyness=0)
+        │
+  GroupedRolloutWorkflow (group_size = G, optional dynamic filter: filter_mixed_reward_group)
+        │
+  OpenAIProxyWorkflow (inline mode, per-episode session API key sk-sess-*)
+        ├──▶ ProxyRolloutServer (FastAPI) ◀──▶ SGLang (token IDs + logprobs + weight version)
+        └──▶ HarborAgentWorkflow.run(data, base_url, api_key, session_id)
+                  ├── loop-wide _LOOP_SEMAPHORES (caps global concurrent Docker trials)
+                  └── Harbor Trial
+                        ├── Agent: Terminus2 / MiniSweAgent / CamelHarborAgent
+                        ├── Environment: Docker container (auto-deleted per trial)
+                        └── Verifier: standard reward.txt/reward.json or TB1PassRatioVerifier
 ```
+
+### 1. Entrypoint & Dataset Ingestion (`ppo_config.py`, `config.py`, `dataset.py`, `train.py`)
+
+- **Config extension without core edits (`ppo_config.py`, `config.py`):**
+  `HarborPPOConfig` subclasses `areal.api.cli_args.PPOConfig` in its own importable
+  module (so AReaL's RPC workers can deserialize it cleanly when launched via
+  `python3 examples/harbor/train.py`). It adds `harbor: HarborConfig` plus
+  `should_accept_fn` / `should_accept_kwargs` for dynamic group filtering.
+- **Task discovery (`dataset.py`):**
+  - `discover_local_tasks` recursively scans any directory containing `task.toml` files
+    (or a single task folder).
+  - `download_registry_tasks` fetches versioned Harbor Registry datasets (e.g.
+    `terminal-bench-sample@2.0`, `terminal-bench@2.0`).
+  - `load_manifest_ordered_tasks` preserves exact Parquet/JSONL row ordering and
+    per-task `parser_name` metadata.
+  - `train.py` supports either an explicit disjoint `harbor.eval_dataset_source` or
+    deterministic splitting via `harbor.val_split_ratio`, and optionally pre-builds
+    local Docker / Compose images (`prebuild_docker_images`) before `PPOTrainer` starts.
+- **Startup guardrails (`train.py`, `workflow.py`):** Before launching workers,
+  `train.py` mints an ephemeral inline `admin_api_key` if left at the default, runs
+  `validate_harbor_runtime_config` (verifying `environment_type`, agent class
+  resolution, Tier 2b networking, and sampling temperature forwarding), and forwards
+  separate `workflow_kwargs` (`config.gconfig`) and `eval_workflow_kwargs`
+  (`config.eval_gconfig`) to `PPOTrainer.train()`.
+
+### 2. Proxy-Isolated Rollout Execution (`workflow.py`)
+
+AReaL automatically detects `HarborAgentWorkflow.run(self, data, **extra_kwargs)` and
+wraps it in `OpenAIProxyWorkflow` (plus `GroupedRolloutWorkflow` when `n_samples > 1`):
+
+- **Strict per-session isolation (no `os.environ` mutation):** `build_trial_config`
+  injects AReaL's per-rollout `base_url` and session API key (`sk-sess-*`) strictly
+  through Harbor's `AgentConfig` (`base_url` / `model_api_format` / `model_api_key_name`
+  on Harbor `main`, with automatic fallback to `AgentConfig.env` and
+  `api_base`/`llm_kwargs` on Harbor `0.24.x`). Concurrent rollouts never collide on
+  process-wide environment variables.
+- **Protocol & Tier 1 / Tier 2 networking:** `resolve_api_format` and
+  `resolve_proxy_endpoint` normalize `/v1` suffixes per protocol
+  (`openai_chat_completions`, `openai_responses`, `anthropic_messages`). For
+  container-installed agents running inside local Docker (Tier 2a, e.g.
+  `mini-swe-agent`), loopback proxy URLs are automatically rewritten to a
+  container-reachable host IP (`container_proxy_host` or `gethostip()`) and added to
+  `AgentConfig.extra_allowed_hosts`. Remote cloud sandboxes with installed agents (Tier
+  2b) fail fast unless `harbor.proxy_public_base_url` is configured.
+- **Global Docker concurrency cap (`_LOOP_SEMAPHORES`):** Because AReaL instantiates one
+  `HarborAgentWorkflow` per rollout group, an instance-local semaphore would allow
+  `n_groups × max_concurrent_trials` containers at once and exhaust Docker's default
+  31-bridge-network subnet pool. `HarborAgentWorkflow` stores semaphores in a
+  `WeakKeyDictionary` keyed by the running event loop (`_LOOP_SEMAPHORES`), enforcing
+  `harbor.max_concurrent_trials` globally across all concurrent groups and eval waves.
+- **Shielded cleanup:** Wall-clock timeouts (`trial_timeout_sec`) and task cancellations
+  run `asyncio.shield(trial._stop_agent_environment())` and clean up per-trial working
+  directories according to `keep_trial_artifacts` (`none` / `failed` / `all`), leaving
+  zero leaked containers.
+
+### 3. Multi-Turn Terminal Agent & Concat Token Export (`camel_harbor_agent.py`)
+
+`CamelHarborAgent` subclasses Harbor's `BaseAgent` (Tier 1 host-side) to execute
+multi-turn Linux tasks natively over Harbor's async `BaseEnvironment.exec()`:
+
+- **4 persistent container shell tools:**
+  - `shell_exec` (`id`, `command`, optional boolean `block` with safe string/bool
+    coercion): blocking commands persist working directory across calls via
+    `/tmp/.camel_harbor_sessions/<id>.cwd` and enforce `command_timeout_sec`;
+    non-blocking calls (`block=false`) launch detached `tmux` (or `nohup`) sessions.
+  - `shell_write_content_to_file` (`file_path`, `content`): base64-encoded atomic file
+    writes inside the container (immune to shell quoting issues).
+  - `shell_view` (`id`): reads the `tmux` pane or session log of a background command.
+  - `shell_write_to_process` (`id`, `command`): sends input to a running `tmux` session
+    or falls back to executing in that session's persisted cwd.
+- **Clean vs. legacy prompt (`prompt_style`):** `prompt_style="clean"` (used in
+  `tbench1_grpo_qwen35_4b_1gpu.yaml`) documents only the 4 real tools and their exact
+  parameter schemas, avoiding Turn-1 `shell_view` wastes, `block=False` polling loops,
+  and non-existent tool calls. `prompt_style="legacy_camel"` preserves byte-identical
+  parity with `examples/terminal_bench/agent/prompts.py`.
+- **Parse-error & context-overflow recovery:** Malformed JSON or XML `<tool_call>`
+  blocks trigger up to `max_parse_errors` corrective user feedback turns; HTTP 400
+  context-length errors break cleanly out of the loop so Harbor still runs the verifier
+  on partial work, and full transcripts are saved to `camel_harbor_transcript.json`.
+- **Prefix-monotonic `concat` export:** Pairing `enable_thinking: false` with
+  `rollout.agent.export_style: concat` and `chat_template_type: concat` packs an entire
+  multi-turn episode into a single sequence (with `loss_mask=1` only on assistant
+  generation tokens), giving ~10× fewer training tokens per update than per-turn
+  `individual` export. (For external agents that strip `reasoning_content` across turns,
+  `harbor_1gpu.yaml` uses `chat_template_type: hf` and `export_style: individual`.)
+
+### 4. Verifier, Failure Classification & Dynamic Filtering (`tb1_pass_ratio_verifier.py`, `workflow.py`)
+
+- **Dense + binary verification (`TB1PassRatioVerifier`):** Wraps Harbor's `Verifier`,
+  parses CTRF JSON, `terminal_bench.parsers.ParserFactory` (if installed), or pytest
+  stdout, and persists `reward`, `pass_ratio`, `all_passed`, `binary_reward`,
+  `passed_tests`, and `total_tests` into `reward.json`. Training can optimize exact
+  binary `all_passed` (`harbor.reward_key: all_passed`) while logging dense `pass_ratio`
+  for diagnostics, or combine multiple reward keys via `harbor.reward_weights`.
+- **Typed failure disposition (`classify_proxy_failure` /
+  `should_reject_failed_sample`):**
+  1. If Harbor's verifier produced valid rewards (even after `AgentTimeoutError` or
+     `NonZeroAgentExitCodeError`), those verifier rewards are preserved.
+  1. Otherwise, model failures (`ContextLengthExceededError`,
+     `OutputLengthExceededError`, `AgentSafetyRefusalError`, and optionally
+     `AgentTimeoutError`) map to `model_failure_zero` (reward `0.0`) only when at least
+     1 LLM turn occurred.
+  1. Infrastructure/sandbox/verifier/wall-clock errors map to `system_failure_reject`
+     (`None`), dropping the broken rollout cleanly without poisoning group baselines.
+- **Dynamic mixed-outcome group filtering (`filter_mixed_reward_group`):** Registered
+  via `should_accept_fn: examples.harbor.workflow.filter_mixed_reward_group`, this
+  DAPO/TMin-style filter drops rollout groups whose rewards have zero spread (all-pass,
+  all-fail, or constant score) and logs rejection counts (`harbor_filter_rejected_*`).
+  Under Dr. GRPO mean-only centering, every accepted group contributes genuine
+  positive/negative advantage contrast.
+
+### 5. Single-GPU 80 GB Memory Architecture (`harbor_1gpu.yaml`, `tbench1_grpo_qwen35_4b_1gpu.yaml`)
+
+Both validated configs run `Qwen/Qwen3.5-4B` on **1× 80 GB GPU** with
+`enable_offload: false` and no `colocation` scheduling strategy:
+
+- **Static GPU 0 sharing:** SGLang and FSDP2 run as separate workers sharing GPU 0 with
+  `rollout.max_head_offpolicyness: 0` (strict on-policy alternation) and
+  `actor.weight_update_mode: disk` (avoiding duplicate-GPU NCCL conflicts).
+- **Memory headroom (~74.2 GB peak on 80 GB H100):** `sglang.mem_fraction_static: 0.25`
+  with `sglang.context_length: 24576` (> `gconfig.max_tokens: 20480` and
+  `actor.mb_spec.max_tokens_per_mb: 20480`), paired with PyTorch FSDP2
+  `offload_params: true` + `per_layer_optim_step: true` (per-layer streaming FP32 AdamW)
+  and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.
+- **Stable Dr. GRPO optimization (`tbench1_grpo_qwen35_4b_1gpu.yaml`):** `lr: 1.0e-6`,
+  explicit integer `warmup_steps: 5` (avoiding `warmup_steps_proportion` ×
+  `total_train_epochs` LR starvation), `weight_decay: 0.01`, `beta2: 0.95`, DAPO
+  Clip-Higher (`eps_clip: 0.2`, `eps_clip_higher: 0.28`), token rejection sampling
+  `[0.5, 5.0]`, group mean-only centering (`reward_norm.std_level: null`,
+  `adv_norm: null`), `kl_ctl: 0.0`, and `batch_size: 4 × n_samples: 8 = 32` accepted
+  rollouts per update.
+
+______________________________________________________________________
 
 ## Agent Execution Tiers & Networking
 
-| Tier                     | Harbor Agent Type             | Examples                                                              | Supported Sandboxes                                          | Notes                                                                                                                                  |
-| :----------------------- | :---------------------------- | :-------------------------------------------------------------------- | :----------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------- |
-| **Tier 1 (Recommended)** | Host-side `BaseAgent`         | `terminus-2`, `camel-harbor-agent`, custom `BaseAgent`                | **All** (`docker`, `daytona`, `modal`, `e2b`, `podman`, ...) | Agent runs on the rollout worker and calls `ProxyRolloutServer` directly.                                                              |
-| **Tier 2a**              | `BaseInstalledAgent` (local)  | `mini-swe-agent`, `claude-code`, `codex`, `openhands-sdk`, `opencode` | Local `docker`, `podman`, `apple-container`                  | Loopback proxy URLs are rewritten to a container-reachable host IP (`harbor.container_proxy_host`) and added to `extra_allowed_hosts`. |
-| **Tier 2b**              | `BaseInstalledAgent` (remote) | Same as Tier 2a                                                       | Remote cloud sandboxes (`daytona`, `modal`, `e2b`)           | Requires setting `harbor.proxy_public_base_url` to an externally reachable proxy/gateway; otherwise fails fast.                        |
+| Tier                     | Harbor Agent Type             | Examples                                          | Supported Sandboxes                 | Networking Behavior                                                                                                                    |
+| :----------------------- | :---------------------------- | :------------------------------------------------ | :---------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------- |
+| **Tier 1 (Recommended)** | Host-side `BaseAgent`         | `terminus-2`, `camel-harbor-agent`, custom agents | **All** (`docker`, `podman`, cloud) | Agent runs on the rollout worker and calls `ProxyRolloutServer` directly.                                                              |
+| **Tier 2a**              | `BaseInstalledAgent` (local)  | `mini-swe-agent`, `claude-code`, `codex`, etc.    | Local `docker`, `podman`            | Loopback proxy URLs are rewritten to a container-reachable host IP (`harbor.container_proxy_host`) and added to `extra_allowed_hosts`. |
+| **Tier 2b**              | `BaseInstalledAgent` (remote) | Same as Tier 2a                                   | Remote cloud sandboxes              | Requires `harbor.proxy_public_base_url` (externally reachable proxy/gateway); otherwise fails fast at startup.                         |
+
+______________________________________________________________________
 
 ## Prerequisites & Runtime Notes
 
 1. A working AReaL installation (`uv sync --extra cuda`) or the official runtime image
    (`ghcr.io/areal-project/areal-runtime:dev-sglang`).
-1. Install Harbor into the same Python environment (tested with `harbor==0.27.0` and
-   `httpx==0.28.1` alongside SGLang `0.5.20` / `transformers==5.12.1` /
-   `areal-runtime:dev-sglang` without `openai`/`litellm` dependency conflicts):
+1. Install the example-scoped Harbor dependencies into the same Python environment
+   (validated with `harbor==0.27.0`, `httpx==0.28.1`, `sglang==0.5.20`,
+   `transformers==5.12.1`, `torch==2.13.0+cu130`):
 
 ```bash
 uv pip install -e examples/harbor
 ```
 
-3. **Docker-out-of-Docker (when running AReaL inside a GPU container)**:
-   - Launch the AReaL container with
-     `--privileged --runtime=nvidia --gpus all --network host --ipc=host --shm-size=64g`.
+3. **Docker-out-of-Docker (when running AReaL inside a GPU container):**
+   - Launch with
+     `--privileged --runtime=nvidia --gpus all --network host --ipc=host --shm-size=64g`
      (`--privileged` prevents containerd/systemd cgroup reloads during sibling
-     `docker build` from revoking `/dev/nvidia*` NVML access.)
+     `docker build` from revoking `/dev/nvidia*` NVML access).
    - Bind-mount the host Docker socket and CLI plugins:
      `-v /var/run/docker.sock:/var/run/docker.sock -v /usr/bin/docker:/usr/bin/docker:ro -v /usr/libexec/docker/cli-plugins:/usr/libexec/docker/cli-plugins:ro`.
    - Ensure `cluster.fileroot` (default `/tmp/areal/experiments`) resolves to the **same
-     absolute path on both the host and the AReaL container** (e.g. symlink `/tmp/areal`
-     on the host to `/ephemeral/areal_experiments` and bind-mount
-     `/ephemeral/areal_experiments:/tmp/areal`), so Harbor's sibling containers mount
-     `/logs/agent` and `/logs/verifier` cleanly.
-   - Setting `harbor.prebuild_images: true` builds compose environments and warms the
-     local Docker build cache for Dockerfile-only tasks before `PPOTrainer` starts.
-1. **SGLang & Single-GPU Settings**:
-   - Keep `sglang.context_length` strictly greater than `gconfig.max_tokens` (e.g.
-     `24576` vs `20480` on 1 GPU, or `40960` vs `32768` on multi-GPU), and keep
-     `actor.mb_spec.max_tokens_per_mb >= gconfig.max_tokens` so long trajectories pack
-     into micro-batches cleanly.
-   - For single-GPU runs (`harbor_1gpu.yaml`, defaulting to `Qwen/Qwen3.5-4B`),
-     `enable_offload: false` is kept off and SGLang + FSDP2 share GPU 0 statically with
-     `sglang.mem_fraction_static: 0.25`, `actor.weight_update_mode: disk`, PyTorch FSDP2
-     `actor.fsdp.offload_params: true` + `actor.fsdp.per_layer_optim_step: true` (FP32
-     `adam` streamed per layer), `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on
-     the actor worker, and `rollout.max_head_offpolicyness: 0`.
-   - External Harbor agents strip `reasoning_content` across turns, so Track 1 configs
-     use `rollout.agent.chat_template_type: hf` and
-     `rollout.agent.export_style: individual`. When thinking is disabled via
-     `+rollout.agent.chat_template_kwargs.enable_thinking=false` (e.g. Track 2 with
-     `CamelHarborAgent`), `export_style=concat` and `chat_template_type=concat` pack
-     multi-turn episodes into single sequences for ~10× fewer training tokens per step.
-     For `Qwen/Qwen3.5-4B`, `harbor_1gpu.yaml` uses
-     `rollout.agent.tool_call_parser: qwen3_coder` and
-     `rollout.agent.reasoning_parser: qwen3`.
+     absolute path on both the host and the AReaL container**, so Harbor's sibling
+     containers mount `/logs/agent` and `/logs/verifier` cleanly.
 
-## Quick Start (Track 1 Integration Suites)
+______________________________________________________________________
 
-Run all commands from the `AReaL` repository root (assuming a sibling `harbor-cookbook`
-checkout at `../harbor-cookbook` for local recipe examples).
+## Validated Configurations & Quick Start
 
-### 1A. Single-GPU Local Task (`Qwen/Qwen3.5-4B` + `terminus-2` + Docker)
+Only the two single-GPU configurations below were validated end-to-end on 1× H100 PCIe
+80 GB; untested multi-GPU and cloud-sandbox YAML presets have been intentionally
+omitted. Run all commands from the `AReaL` repository root.
+
+### 1. General Harbor Integration (`configs/harbor_1gpu.yaml`)
+
+Validates local tasks, multi-reward `reward.json`, Harbor Registry datasets, and Tier 2a
+container-installed agents with `Qwen/Qwen3.5-4B` on 1× 80 GB GPU:
+
+- **1A — Local task (`terminus-2` + Docker):**
 
 ```bash
 python3 examples/harbor/train.py \
@@ -113,21 +247,7 @@ python3 examples/harbor/train.py \
     total_train_steps=2
 ```
 
-For 2-GPU disaggregated training (dedicated SGLang GPU + dedicated FSDP2 GPU with XCCL
-weight sync), use `examples/harbor/configs/harbor_2gpu_disagg.yaml`:
-
-```bash
-python3 examples/harbor/train.py \
-    --config examples/harbor/configs/harbor_2gpu_disagg.yaml \
-    harbor.dataset_source=../harbor-cookbook/harbor_cookbook/recipes/simple-task \
-    actor.path=Qwen/Qwen3-8B
-```
-
-### 1B. Multi-Reward Tasks (`reward.json`)
-
-For Harbor tasks producing multi-key `reward.json` (such as
-`harbor_cookbook/recipes/multi-reward`), pass linear weights with Hydra's `+` override
-syntax so new keys are added to the empty `reward_weights: {}` dict:
+- **1B — Multi-reward task (`reward.json` weighted sum):**
 
 ```bash
 python3 examples/harbor/train.py \
@@ -139,11 +259,7 @@ python3 examples/harbor/train.py \
     total_train_steps=2
 ```
 
-All individual reward dimensions are logged to `stats_tracker` under
-`harbor/reward/<key>` (e.g. `harbor/reward/correctness`, `harbor/reward/performance`,
-`harbor/reward_final`).
-
-### 1C. Harbor Registry Dataset (`terminal-bench-sample@2.0` / `terminal-bench@2.0`)
+- **1C — Harbor Registry dataset (`terminal-bench-sample@2.0`):**
 
 ```bash
 python3 examples/harbor/train.py \
@@ -155,18 +271,7 @@ python3 examples/harbor/train.py \
     total_train_steps=2
 ```
 
-For multi-GPU Docker or cloud sandboxes (Daytona / Modal / E2B):
-
-```bash
-export DAYTONA_API_KEY=...
-python3 examples/harbor/train.py \
-    --config examples/harbor/configs/terminus2_daytona_grpo.yaml \
-    harbor.dataset_source=terminal-bench@2.0 \
-    harbor.environment_type=daytona \
-    actor.path=Qwen/Qwen3-8B
-```
-
-### 1D. Tier 2 Container-Installed Agents (`mini-swe-agent`, `claude-code`, `codex`)
+- **1D — Tier 2a container-installed agent (`mini-swe-agent` + Docker):**
 
 ```bash
 python3 examples/harbor/train.py \
@@ -179,87 +284,28 @@ python3 examples/harbor/train.py \
     total_train_steps=2
 ```
 
-For multi-GPU `claude-code` or `codex` runs, use
-`examples/harbor/configs/installed_agent_docker.yaml`:
+### 2. Terminal-Bench 1.0 Dr. GRPO (`configs/tbench1_grpo_qwen35_4b_1gpu.yaml`)
 
-```bash
-python3 examples/harbor/train.py \
-    --config examples/harbor/configs/installed_agent_docker.yaml \
-    harbor.agent_name=claude-code \
-    harbor.dataset_source=terminal-bench@2.0 \
-    actor.path=Qwen/Qwen3-8B
-```
-
-The workflow automatically aligns the proxy protocol and `/v1` path suffix:
-
-- `claude-code` → `anthropic_messages` (`ANTHROPIC_API_KEY`, `/v1/messages`)
-- `codex` → `openai_responses` (`OPENAI_API_KEY`, `/v1/responses`)
-- `terminus-2`, `mini-swe-agent`, `openhands-sdk`, `opencode` →
-  `openai_chat_completions` (`OPENAI_API_KEY`, `/v1/chat/completions`)
-
-## Track 2: Terminal-Bench 1.0 RL (`CamelHarborAgent` + `TB1PassRatioVerifier`)
-
-### Recommended 1× H100 Dr. GRPO Recipe (`Qwen/Qwen3.5-4B`)
-
-`examples/harbor/configs/tbench1_grpo_qwen35_4b_1gpu.yaml` pairs `CamelHarborAgent`
-(`prompt_style=clean`, 4 persistent shell tools, `export_style=concat`, non-thinking
-mode) and `TB1PassRatioVerifier` (training on exact binary `all_passed` while also
-logging dense `pass_ratio`) with literature-aligned agentic RL settings for
-`Qwen/Qwen3.5-4B` on a single 80 GB GPU without `torch_memory_saver`
-(`enable_offload: false`):
-
-- **Optimizer & schedule**: `lr: 1.0e-6`, explicit integer `warmup_steps: 5`,
-  `weight_decay: 0.01`, `beta1: 0.9`, `beta2: 0.95`, `gradient_clipping: 1.0`, FP32
-  FSDP2 `adam` with `offload_params: true` and `per_layer_optim_step: true`.
-- **Dynamic mixed-outcome sampling + Dr. GRPO + DAPO Clip-Higher**:
-  `should_accept_fn: examples.harbor.workflow.filter_mixed_reward_group` (skips all-pass
-  / all-fail / zero-variance groups), `batch_size: 4 × n_samples: 8 = 32` accepted
-  rollouts/update, `eps_clip: 0.2`, `eps_clip_higher: 0.28`, token rejection sampling
-  (`[0.5, 5.0]`), group mean-only centering
-  (`reward_norm: {mean_level: group, std_level: null}`), `adv_norm: null`,
-  `reward_scaling: 1.0`, `kl_ctl: 0.0`.
-- **Multi-turn serving & fixed held-out eval**: `prompt_style: clean`,
-  `max_iteration: 30`, `command_timeout_sec: 60.0`, `max_new_tokens: 4096`,
-  `max_tokens: 20480`, `sglang.context_length: 24576`,
-  `sglang.disable_radix_cache: false`, `sglang.mem_fraction_static: 0.25`,
-  `max_concurrent_trials: 12` (enforced loop-wide across concurrent groups), plus
-  `evaluator.eval_before_train: true` and `eval_gconfig.n_samples: 3` for repeated
-  `pass@1 ± SE` evaluation.
+Trains `Qwen/Qwen3.5-4B` for 25 Dr. GRPO steps with `CamelHarborAgent`
+(`prompt_style=clean`, `export_style=concat`, non-thinking mode), `TB1PassRatioVerifier`
+(`reward_key=all_passed`), dynamic mixed-outcome group filtering
+(`filter_mixed_reward_group`), and fixed held-out evaluation at Updates
+`0, 5, 10, 15, 20, 25`:
 
 ```bash
 PYTHONPATH=. python3 examples/harbor/train.py \
     --config examples/harbor/configs/tbench1_grpo_qwen35_4b_1gpu.yaml \
     harbor.dataset_source=/path/to/harbor_tb1_train_noncore \
     harbor.eval_dataset_source=/path/to/harbor_tb1_eval_core10 \
-    valid_dataset.batch_size=10 \
-    total_train_steps=25 \
-    evaluator.freq_steps=5
+    valid_dataset.batch_size=10
 ```
 
-### 2× H100/H200 Legacy Alignment Config (`tbench1_align_h100.yaml`)
+### 3. Rollout Audit, Collapse Diagnostics & Plotting
 
-`examples/harbor/configs/tbench1_align_h100.yaml` reproduces the legacy
-[`examples/terminal_bench/`](../terminal_bench/) PPO/GRPO settings (`lr: 1.7e-5`,
-`eps_clip: 0.4`, batch advantage normalization, `reward_scaling: 10.0`) adapted to 2×
-H100/H200 GPUs for systems parity checks. Note that those legacy hyperparameters are
-aggressive for smaller dense models like `Qwen/Qwen3.5-4B` and can trigger policy
-collapse after a few steps; use `tbench1_grpo_qwen35_4b_1gpu.yaml` above for actual RL
-training.
-
-```bash
-python3 examples/harbor/train.py \
-    --config examples/harbor/configs/tbench1_align_h100.yaml \
-    harbor.dataset_source=/path/to/harbor_tb1_easy \
-    harbor.manifest_parquet=/path/to/tbench-selected-tasks-easy.parquet
-```
-
-### Rollout Integrity Audit & RL Collapse Diagnostics
-
-Audit any run, detect RL collapse signals (repetition loops, malformed `<tool_call>`
-syntax, turn-floor collapse, zero-full-pass streaks, entropy anomalies, KL spikes, and
-gradient-norm spikes), optionally aggregate held-out `eval-rollout/` checkpoints into
-`pass@1 ± SE`, and generate `rollout_audit_summary.json`, `per_step_metrics.csv`,
-`eval_metrics.csv`, and `harbor_tbench_reward.png`:
+Inspect rollout JSONL dumps, detect RL collapse signals (repetition loops, malformed
+`<tool_call>` syntax, turn-floor collapse, zero-full-pass streaks, entropy anomalies, KL
+spikes, gradient-norm spikes), compute held-out `pass@1 ± SE`, and regenerate
+`harbor_tbench_reward.png`:
 
 ```bash
 python3 examples/harbor/scripts/compare_tbench_alignment.py \
@@ -271,28 +317,29 @@ python3 examples/harbor/scripts/compare_tbench_alignment.py \
     --expected-min-versions 25
 ```
 
-## Validation Results (1× H100 80 GB, Unmodified `origin/main`)
+______________________________________________________________________
 
-All suites below were validated end-to-end on 1× NVIDIA H100 PCIe 80 GB inside
-`ghcr.io/areal-project/areal-runtime:dev-sglang` (`torch==2.13.0+cu130`,
-`sglang==0.5.20`, `transformers==5.12.1`, `harbor==0.27.0`) against unmodified
-`areal-project/AReaL` `main` (`792554ff`, zero edits under `areal/`) with
-`Qwen/Qwen3.5-4B`, `enable_offload=false`, `weight_update_mode=disk`, and 0 leaked
-Docker containers after every run:
+## Validation Results (1× H100 PCIe 80 GB, Unmodified `origin/main`)
 
-| Suite                         | Dataset / Harness                                                                                                           | Steps |   Rollout Rows (Versions)   | Trial Rewards | Mean Reward / Metric Highlights                                                                                                                                                                                                                                            | `kl_div_dual/avg` | Peak VRAM  | Audit  |
-| :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------- | :---: | :-------------------------: | :-----------: | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------: | :--------: | :----: |
-| **Gate 0**                    | `simple-task` / `terminus-2` (smoke, `offload_params=false`)                                                                |   1   |          13 (`v0`)          |       4       | `reward=1.00`, `behave_imp_weight=0.9982`, disk sync `23.5s`                                                                                                                                                                                                               |     `0.0263`      | `74.46 GB` |  PASS  |
-| **Track 1A**                  | `simple-task` / `terminus-2` (`harbor_1gpu.yaml`)                                                                           |   2   |        25 (`v0–v1`)         |       8       | `reward=1.00`, `behave_imp_weight=0.9925–0.9987`                                                                                                                                                                                                                           |  `0.0254–0.0257`  | `44.81 GB` |  PASS  |
-| **Track 1B**                  | `multi-reward` (`0.7*correctness + 0.3*performance`)                                                                        |   2   |        42 (`v0–v1`)         |       8       | Step 0 `1.00`; Step 1 `0.75*0.7 + 1.00*0.3 = 0.8250`                                                                                                                                                                                                                       |  `0.0157–0.0158`  | `68.72 GB` |  PASS  |
-| **Track 1C**                  | `terminal-bench-sample@2.0` (Harbor Registry, 10 tasks)                                                                     |   2   |        116 (`v0–v1`)        |       8       | Step 0 `0.25`, Step 1 `0.00`; verified P1-1 reward preservation & `system_failure_reject`                                                                                                                                                                                  |  `0.0105–0.0112`  | `68.04 GB` |  PASS  |
-| **Track 1D**                  | `simple-task` / `mini-swe-agent` (Tier 2a Docker)                                                                           |   2   |        25 (`v0–v1`)         |       8       | `reward=1.00`; verified host-IP rewrite, `extra_allowed_hosts`, & P1-2 temp warning                                                                                                                                                                                        |  `0.0285–0.0331`  | `41.39 GB` |  PASS  |
-| **Track 2 (Dr. GRPO, 25-st)** | Disjoint 41 non-core TB 1.0 train / 10 `terminal-bench-core==0.1.1` eval (`tbench1_grpo_qwen35_4b_1gpu.yaml`, `all_passed`) |  25   | 1,876 (`v0–v24`) + 180 eval |     2,056     | **0 collapse warnings**, **0 subnet errors**; held-out core `pass@1` rose `40.0% ± 10.0 pp` (Update 0) → **`56.7%`** (Updates 10 & 15) → **`53.3% ± 6.7 pp`** (Update 25, `+13.3 pp`); eval turns dropped monotonically `22.80 → 19.53`; `behave_imp_weight=1.0000–1.0029` |  `0.0004–0.0051`  | `~74.2 GB` |  PASS  |
-| **Track 2 (legacy HPs)**      | 58 TB 1.0 tasks (`tbench1_align_h100.yaml`, `lr=1.7e-5`, `eps_clip=0.4`, `adv_norm=batch`, `reward_scaling=10`)             |  10   |        160 (`v0–v9`)        |      160      | Systems audit PASS, but **24 collapse warnings** (`v4–v9` gibberish `<tool_call>` loops, `0/96` full passes, mean `pass_ratio=0.1280` on `v4–v9`)                                                                                                                          |  `0.0014–0.0181`  | `63.73 GB` | PASS\* |
+All suites below ran end-to-end inside `ghcr.io/areal-project/areal-runtime:dev-sglang`
+(`torch==2.13.0+cu130`, `sglang==0.5.20`, `transformers==5.12.1`, `harbor==0.27.0`)
+against unmodified `areal-project/AReaL` `main` (`792554ff`, zero edits under `areal/`)
+with `Qwen/Qwen3.5-4B`, `enable_offload=false`, `weight_update_mode=disk`, and `0`
+leaked Docker containers after every run:
 
-\*Held-out `terminal-bench-core==0.1.1` evaluation (`10` disjoint core tasks × `3`
-repeats per checkpoint = `30` rollouts/checkpoint, fixed `temperature=1.0`,
-`top_p=1.0`):
+| Suite                         | Config / Harness                                                                                    | Steps |   Rollout Rows (Versions)   | Trial Rewards | Metric Highlights                                                                                                                                                     | `kl_div_dual/avg` | Peak VRAM  | Audit |
+| :---------------------------- | :-------------------------------------------------------------------------------------------------- | :---: | :-------------------------: | :-----------: | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------: | :--------: | :---: |
+| **Gate 0**                    | `simple-task` / `terminus-2` (smoke, `offload_params=false`)                                        |   1   |          13 (`v0`)          |       4       | `reward=1.00`, `behave_imp_weight=0.9982`, disk sync `23.5s`                                                                                                          |     `0.0263`      | `74.46 GB` | PASS  |
+| **Track 1A**                  | `harbor_1gpu.yaml` / `simple-task` (`terminus-2`)                                                   |   2   |        25 (`v0–v1`)         |       8       | `reward=1.00`, `behave_imp_weight=0.9925–0.9987`                                                                                                                      |  `0.0254–0.0257`  | `44.81 GB` | PASS  |
+| **Track 1B**                  | `harbor_1gpu.yaml` / `multi-reward` (`0.7*correctness + 0.3*performance`)                           |   2   |        42 (`v0–v1`)         |       8       | Step 0 `1.00`; Step 1 `0.75*0.7 + 1.00*0.3 = 0.8250`                                                                                                                  |  `0.0157–0.0158`  | `68.72 GB` | PASS  |
+| **Track 1C**                  | `harbor_1gpu.yaml` / `terminal-bench-sample@2.0` (Harbor Registry, 10 tasks)                        |   2   |        116 (`v0–v1`)        |       8       | Step 0 `0.25`, Step 1 `0.00`; verified verifier-reward preservation & `system_failure_reject`                                                                         |  `0.0105–0.0112`  | `68.04 GB` | PASS  |
+| **Track 1D**                  | `harbor_1gpu.yaml` / `simple-task` (`mini-swe-agent`, Tier 2a Docker)                               |   2   |        25 (`v0–v1`)         |       8       | `reward=1.00`; verified host-IP rewrite, `extra_allowed_hosts`, & startup temperature-parity warning                                                                  |  `0.0285–0.0331`  | `41.39 GB` | PASS  |
+| **Track 2 (Dr. GRPO, 25-st)** | `tbench1_grpo_qwen35_4b_1gpu.yaml` (41 non-core TB 1.0 train / 10 disjoint core eval, `all_passed`) |  25   | 1,876 (`v0–v24`) + 180 eval |     2,056     | **0 collapse warnings**, **0 subnet errors**; held-out `pass@1` `40.0% → 56.7% (peak) → 53.3% (+13.3 pp)`; `behave_imp_weight=1.0000–1.0029`, `grad_norm=0.268–0.752` |  `0.0004–0.0051`  | `~74.2 GB` | PASS  |
+
+### Held-Out `terminal-bench-core==0.1.1` Evaluation Progression
+
+Evaluated across `10` strictly disjoint `terminal-bench-core==0.1.1` easy tasks × `3`
+repeats per checkpoint (`30` rollouts/checkpoint, `temperature=1.0`, `top_p=1.0`):
 
 |     RL Update      | Held-Out `pass@1` (± SE) | Repeat Scores (`k=3`) | Held-Out `pass_ratio` | Eval Mean Turns | Core Tasks Solved (`≥1/3`) |
 | :----------------: | :----------------------: | :-------------------: | :-------------------: | :-------------: | :------------------------: |
@@ -303,52 +350,53 @@ repeats per checkpoint = `30` rollouts/checkpoint, fixed `temperature=1.0`,
 |       **20**       |     `46.7% ± 6.7 pp`     |   `40% / 60% / 40%`   |       `0.6306`        |     `19.73`     |          `6 / 10`          |
 |   **25** (final)   |   **`53.3% ± 6.7 pp`**   |   `60% / 40% / 60%`   |       `0.6787`        |   **`19.53`**   |        **`8 / 10`**        |
 
-![Track 2 Terminal-Bench 1.0 25-step Dr. GRPO held-out core eval and training audit](harbor_tbench_reward.png)
+______________________________________________________________________
 
-## Online Proxy Mode (Decoupled Harbor Driver)
+## Online Proxy Mode (`online_driver.py`, CPU Unit-Tested)
 
-When running AReaL in `rollout.agent.mode=online`, launch the trainer first and then
-drive Harbor trials from any CPU node:
+For decoupled `rollout.agent.mode=online` deployments where Harbor trials run on
+separate CPU nodes against AReaL's proxy gateway, `online_driver.py` implements
+`/rl/start_session` (with HTTP 429 backoff), `/rl/set_reward`, and `/rl/end_session`
+around `HarborAgentWorkflow`. *(Note: online driver logic is verified by CPU unit tests;
+end-to-end GPU validation above exercised inline proxy mode.)*
 
 ```bash
 python3 examples/harbor/online_driver.py \
     --gateway-url http://<areal-gateway-host>:<port> \
     --admin-key <admin-api-key> \
-    --dataset terminal-bench@2.0 \
+    --dataset terminal-bench-sample@2.0 \
     --agent terminus-2 \
     --env docker \
     --concurrency 8 \
     --epochs 3
 ```
 
+______________________________________________________________________
+
 ## Testing & Verification
 
 Run the CPU-only unit test suite (requires no GPU or Docker; Harbor-dependent tests
-automatically skip if `harbor` is not installed):
+automatically skip when `harbor` is not installed, and all tests run with `0` skipped
+when `harbor` is installed):
 
 ```bash
-pytest -v tests/test_harbor_workflow.py
+pytest -vv tests/test_harbor_workflow.py
 ```
 
 ## Files
 
-| File                                       | Description                                                                                                                                   |
-| :----------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------- |
-| `config.py`                                | `HarborConfig` dataclass with validation (zero heavy dependencies)                                                                            |
-| `ppo_config.py`                            | `HarborPPOConfig` extending AReaL `PPOConfig`                                                                                                 |
-| `dataset.py`                               | Local `task.toml` scanner, Harbor Registry downloader, manifest loader, HF Dataset builder, Docker/compose image pre-builder                  |
-| `workflow.py`                              | `HarborAgentWorkflow` (proxy URL/protocol resolution, concurrency semaphore, failure classification, cleanup)                                 |
-| `train.py`                                 | `PPOTrainer` entrypoint for Harbor tasks (fail-fast config validation and ephemeral `admin_api_key` in inline mode)                           |
-| `camel_harbor_agent.py`                    | `CamelHarborAgent` (Harbor `BaseAgent` matching `examples/terminal_bench` prompt, persistent shell/tmux tools, and parse recovery)            |
-| `tb1_pass_ratio_verifier.py`               | `TB1PassRatioVerifier` (dense `pass_ratio` + `all_passed` Harbor verifier)                                                                    |
-| `online_driver.py`                         | Standalone async Harbor driver for AReaL online proxy mode                                                                                    |
-| `configs/harbor_1gpu.yaml`                 | 1× GPU GRPO config for `Qwen/Qwen3.5-4B` without offloading (`enable_offload: false`, `weight_update_mode: disk`)                             |
-| `configs/harbor_2gpu_disagg.yaml`          | 2× GPU disaggregated GRPO config (dedicated SGLang + FSDP2 with XCCL sync)                                                                    |
-| `configs/terminus2_docker_grpo.yaml`       | Multi-GPU `terminus-2` + Docker GRPO config                                                                                                   |
-| `configs/terminus2_daytona_grpo.yaml`      | Multi-GPU `terminus-2` + Daytona/cloud sandbox GRPO config                                                                                    |
-| `configs/installed_agent_docker.yaml`      | Tier 2 container-installed agent (`mini-swe-agent`, `claude-code`, `codex`) config                                                            |
-| `configs/tbench1_grpo_qwen35_4b_1gpu.yaml` | Recommended 1× H100 Dr. GRPO + DAPO Clip-Higher Terminal-Bench 1.0 config for `Qwen/Qwen3.5-4B` (`CamelHarborAgent` + `TB1PassRatioVerifier`) |
-| `configs/tbench1_align_h100.yaml`          | 2× H100/H200 legacy Terminal-Bench 1.0 alignment config (`CamelHarborAgent` + `TB1PassRatioVerifier`)                                         |
-| `scripts/compare_tbench_alignment.py`      | Rollout JSONL integrity auditor, RL collapse detector, held-out `eval-rollout` `pass@1 ± SE` aggregator, and 2/3-panel audit plotter          |
-| `harbor_tbench_reward.png`                 | 25-step Track 2 Dr. GRPO held-out core `pass@1 ± SE` and training audit figure on 1× H100 (`Qwen/Qwen3.5-4B`)                                 |
-| `tests/test_harbor_workflow.py`            | CPU-only unit test suite (pure-Python tests run without `harbor`; full suite runs with `harbor`)                                              |
+| File                                       | Description                                                                                                                               |
+| :----------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- |
+| `config.py`                                | `HarborConfig` dataclass and validation (zero heavy dependencies)                                                                         |
+| `ppo_config.py`                            | `HarborPPOConfig` extending AReaL `PPOConfig` with `harbor` and `should_accept_fn`                                                        |
+| `dataset.py`                               | Local `task.toml` discovery, Harbor Registry downloader, manifest loader, HF Dataset builder, Docker/compose image pre-builder            |
+| `workflow.py`                              | `HarborAgentWorkflow` (proxy isolation, Tier 1/2 URL resolution, loop-wide semaphore, failure dispositions, `filter_mixed_reward_group`)  |
+| `train.py`                                 | `PPOTrainer` entrypoint with fail-fast runtime validation, ephemeral inline `admin_api_key`, and separate train/eval `gconfig` forwarding |
+| `camel_harbor_agent.py`                    | `CamelHarborAgent` (Harbor `BaseAgent` with `clean` / `legacy_camel` prompts, persistent shell/tmux tools, and parse/overflow recovery)   |
+| `tb1_pass_ratio_verifier.py`               | `TB1PassRatioVerifier` (Harbor `Verifier` extracting both exact binary `all_passed` and dense `pass_ratio` into `reward.json`)            |
+| `online_driver.py`                         | Standalone async Harbor driver for AReaL online proxy mode (CPU unit-tested)                                                              |
+| `configs/harbor_1gpu.yaml`                 | Validated 1× 80 GB GPU config for Track 1 Harbor integration suites (`Qwen/Qwen3.5-4B`, `terminus-2` / `mini-swe-agent`)                  |
+| `configs/tbench1_grpo_qwen35_4b_1gpu.yaml` | Validated 1× H100 25-step Dr. GRPO + DAPO Clip-Higher Terminal-Bench 1.0 config (`CamelHarborAgent` + `TB1PassRatioVerifier`)             |
+| `scripts/compare_tbench_alignment.py`      | Rollout JSONL integrity auditor, RL collapse detector, held-out `eval-rollout` `pass@1 ± SE` aggregator, and 2/3-panel audit plotter      |
+| `harbor_tbench_reward.png`                 | 25-step Dr. GRPO held-out `terminal-bench-core==0.1.1` `pass@1 ± SE` and training audit curve (`Qwen/Qwen3.5-4B`, 1× H100)                |
+| `tests/test_harbor_workflow.py`            | CPU-only unit test suite covering config, dataset, workflow, agent, verifier, online driver, audit script, and YAML invariants            |

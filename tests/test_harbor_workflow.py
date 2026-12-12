@@ -1181,7 +1181,10 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
 
         configs_dir = _AREAL_ROOT / "examples" / "harbor" / "configs"
         yaml_files = sorted(configs_dir.glob("*.yaml"))
-        self.assertGreaterEqual(len(yaml_files), 3)
+        self.assertEqual(
+            [p.name for p in yaml_files],
+            ["harbor_1gpu.yaml", "tbench1_grpo_qwen35_4b_1gpu.yaml"],
+        )
         for path in yaml_files:
             with path.open() as f:
                 doc = yaml.safe_load(f)
@@ -1798,7 +1801,7 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             self.assertIn("TOOL_CALL_SYNTAX_COLLAPSE", codes)
             self.assertIn("TURN_FLOOR_COLLAPSE", codes)
 
-    def test_1gpu_and_2gpu_disagg_yaml_configs(self) -> None:
+    def test_validated_1gpu_yaml_configs(self) -> None:
         try:
             import yaml
         except ImportError:
@@ -1808,42 +1811,32 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             Path(__file__).resolve().parents[1] / "examples" / "harbor" / "configs"
         )
 
-        # 1-GPU no-offload config (Qwen3.5-4B, static GPU sharing via separation)
-        c1 = yaml.safe_load(
-            (configs_dir / "harbor_1gpu.yaml").read_text(encoding="utf-8")
-        )
-        self.assertEqual(c1["cluster"]["n_gpus_per_node"], 1)
-        self.assertFalse(c1["enable_offload"])
-        self.assertEqual(c1["rollout"]["backend"], "sglang:d1p1t1")
-        self.assertEqual(c1["actor"]["backend"], "fsdp:d1p1t1")
-        self.assertNotIn("scheduling_strategy", c1["rollout"])
-        self.assertEqual(c1["actor"]["path"], "Qwen/Qwen3.5-4B")
-        self.assertEqual(c1["rollout"]["agent"]["tool_call_parser"], "qwen3_coder")
-        self.assertEqual(c1["rollout"]["agent"]["reasoning_parser"], "qwen3")
-        self.assertEqual(c1["actor"]["weight_update_mode"], "disk")
-        self.assertTrue(c1["actor"]["fsdp"]["offload_params"])
-        self.assertEqual(c1["rollout"]["max_head_offpolicyness"], 0)
-        self.assertGreater(c1["sglang"]["context_length"], c1["gconfig"]["max_tokens"])
-        self.assertLessEqual(c1["sglang"]["mem_fraction_static"], 0.35)
-        self.assertFalse(c1["sglang"]["enable_memory_saver"])
-        self.assertNotIn("enable_weights_cpu_backup", c1["sglang"])
-        self.assertTrue(c1["actor"]["fsdp"]["per_layer_optim_step"])
-        self.assertEqual(c1["actor"]["optimizer_dtype"], "float32")
-        self.assertEqual(c1["actor"]["optimizer"]["type"], "adam")
-        self.assertTrue(c1["actor"]["fsdp"]["memory_efficient_load"])
-        self.assertTrue(c1["rollout"]["dump_to_file"])
-        self.assertEqual(c1["harbor"]["keep_trial_artifacts"], "failed")
-
-        # 2-GPU disaggregated configs (dedicated SGLang GPU + FSDP2 GPU)
-        for filename in ("tbench1_align_h100.yaml", "harbor_2gpu_disagg.yaml"):
+        for filename in ("harbor_1gpu.yaml", "tbench1_grpo_qwen35_4b_1gpu.yaml"):
             cfg = yaml.safe_load((configs_dir / filename).read_text(encoding="utf-8"))
-            self.assertEqual(cfg["cluster"]["n_gpus_per_node"], 2, filename)
+            self.assertEqual(cfg["cluster"]["n_gpus_per_node"], 1, filename)
             self.assertFalse(cfg["enable_offload"], filename)
             self.assertEqual(cfg["rollout"]["backend"], "sglang:d1p1t1", filename)
             self.assertEqual(cfg["actor"]["backend"], "fsdp:d1p1t1", filename)
-            self.assertEqual(cfg["actor"]["weight_update_mode"], "xccl", filename)
-            self.assertFalse(cfg["actor"]["fsdp"]["offload_params"], filename)
+            self.assertNotIn("scheduling_strategy", cfg["rollout"], filename)
+            self.assertEqual(cfg["actor"]["path"], "Qwen/Qwen3.5-4B", filename)
+            self.assertEqual(
+                cfg["rollout"]["agent"]["tool_call_parser"], "qwen3_coder", filename
+            )
+            self.assertEqual(
+                cfg["rollout"]["agent"]["reasoning_parser"], "qwen3", filename
+            )
+            self.assertEqual(cfg["actor"]["weight_update_mode"], "disk", filename)
+            self.assertTrue(cfg["actor"]["fsdp"]["offload_params"], filename)
+            self.assertEqual(cfg["rollout"]["max_head_offpolicyness"], 0, filename)
+            self.assertGreater(
+                cfg["sglang"]["context_length"], cfg["gconfig"]["max_tokens"], filename
+            )
+            self.assertLessEqual(cfg["sglang"]["mem_fraction_static"], 0.35, filename)
+            self.assertFalse(cfg["sglang"]["enable_memory_saver"], filename)
+            self.assertNotIn("enable_weights_cpu_backup", cfg["sglang"], filename)
             self.assertTrue(cfg["actor"]["fsdp"]["per_layer_optim_step"], filename)
+            self.assertEqual(cfg["actor"]["optimizer_dtype"], "float32", filename)
+            self.assertEqual(cfg["actor"]["optimizer"]["type"], "adam", filename)
             self.assertTrue(cfg["actor"]["fsdp"]["memory_efficient_load"], filename)
             self.assertTrue(cfg["rollout"]["dump_to_file"], filename)
             self.assertEqual(cfg["harbor"]["keep_trial_artifacts"], "failed", filename)
@@ -1858,7 +1851,10 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             Path(__file__).resolve().parents[1] / "examples" / "harbor" / "configs"
         )
         yaml_files = sorted(configs_dir.glob("*.yaml"))
-        self.assertGreaterEqual(len(yaml_files), 6)
+        self.assertEqual(
+            [p.name for p in yaml_files],
+            ["harbor_1gpu.yaml", "tbench1_grpo_qwen35_4b_1gpu.yaml"],
+        )
         for ypath in yaml_files:
             cfg = yaml.safe_load(ypath.read_text(encoding="utf-8"))
             self.assertFalse(cfg["enable_offload"], ypath.name)
@@ -2058,7 +2054,10 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
 
         configs_dir = _AREAL_ROOT / "examples" / "harbor" / "configs"
         yaml_files = sorted(configs_dir.glob("*.yaml"))
-        self.assertGreaterEqual(len(yaml_files), 6)
+        self.assertEqual(
+            [p.name for p in yaml_files],
+            ["harbor_1gpu.yaml", "tbench1_grpo_qwen35_4b_1gpu.yaml"],
+        )
         with tempfile.TemporaryDirectory() as tmp:
             fileroot = str(Path(tmp) / "experiments")
             nr_root = str(Path(tmp) / "name_resolve")
@@ -2303,13 +2302,23 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("warmup_steps_proportion", cfg["actor"]["optimizer"])
         self.assertEqual(cfg["harbor"]["agent_kwargs"]["prompt_style"], "clean")
         self.assertEqual(cfg["harbor"]["reward_key"], "all_passed")
+        self.assertEqual(cfg["total_train_steps"], 25)
+        self.assertEqual(cfg["evaluator"]["freq_steps"], 5)
         self.assertTrue(cfg["evaluator"]["eval_before_train"])
         self.assertEqual(cfg["eval_gconfig"]["n_samples"], 3)
 
     @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
-    def test_camel_harbor_agent_clean_prompt_and_top_p(self) -> None:
-        from examples.harbor.camel_harbor_agent import CamelHarborAgent
+    async def test_camel_harbor_agent_clean_prompt_bool_coercion_and_top_p(
+        self,
+    ) -> None:
+        from examples.harbor.camel_harbor_agent import CamelHarborAgent, _coerce_bool
         from examples.harbor.workflow import _filter_agent_kwargs
+
+        self.assertIs(_coerce_bool("false"), False)
+        self.assertIs(_coerce_bool("False"), False)
+        self.assertIs(_coerce_bool("0"), False)
+        self.assertIs(_coerce_bool("true"), True)
+        self.assertIs(_coerce_bool(None, default=True), True)
 
         with tempfile.TemporaryDirectory() as tmp:
             logs_dir = Path(tmp) / "agent_clean"
@@ -2326,8 +2335,42 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("diverse tools", sys_prompt)
             self.assertNotIn("shell_kill_process", sys_prompt)
             self.assertNotIn("/no_think", sys_prompt)
-            self.assertIn("block=True", sys_prompt)
+            self.assertNotIn("block=True", sys_prompt)
+            self.assertNotIn("shell_write_to_process(id, input)", sys_prompt)
+            self.assertIn("`shell_write_to_process`", sys_prompt)
+            self.assertIn("`command` (string)", sys_prompt)
             self.assertEqual(agent.options.top_p, 0.95)
+
+            recorded: list[str] = []
+
+            class DummyEnv:
+                async def exec(self, *, command: str, **kwargs):
+                    recorded.append(command)
+                    return SimpleNamespace(stdout="ok\n", stderr="", return_code=0)
+
+            env = DummyEnv()
+            # String "false" for block must launch a background command, not block
+            bg_out = await agent._execute_tool(
+                env,  # type: ignore[arg-type]
+                "shell_exec",
+                {"id": "bg1", "command": "sleep 10", "block": "false"},
+            )
+            self.assertIn("Started background command", bg_out)
+            self.assertIn("tmux new-session -d", recorded[0])
+
+            # shell_write_to_process accepts schema parameter "command" and fallback "input"
+            await agent._execute_tool(
+                env,  # type: ignore[arg-type]
+                "shell_write_to_process",
+                {"id": "bg1", "command": "echo schema_ok"},
+            )
+            self.assertIn("schema_ok", recorded[1])
+            await agent._execute_tool(
+                env,  # type: ignore[arg-type]
+                "shell_write_to_process",
+                {"id": "bg1", "input": "echo fallback_ok"},
+            )
+            self.assertIn("fallback_ok", recorded[2])
 
         merged = _filter_agent_kwargs(
             CamelHarborAgent,
@@ -2348,6 +2391,7 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             w3 = HarborAgentWorkflow(harbor_config={"max_concurrent_trials": 5})
             self.assertIs(w1._get_semaphore(), w2._get_semaphore())
             self.assertIsNot(w1._get_semaphore(), w3._get_semaphore())
+            self.assertFalse(hasattr(w1, "_semaphore_loop"))
 
         asyncio.run(_check())
 

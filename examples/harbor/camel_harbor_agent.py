@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Harbor BaseAgent replicating AReaL/examples/terminal_bench's CamelTerminalAgent.
+"""Harbor BaseAgent for Terminal-Bench RL with persistent container shell tools.
 
-Preserves byte-identical system prompt (``get_developer_agent_prompt`` with
-``non_think_mode=True``), user prompt framing, 4 shell tool schemas
-(``shell_exec``, ``shell_view``, ``shell_write_to_process``,
-``shell_write_content_to_file``), and ``<tool_call>`` JSON parse-error recovery
-while executing commands natively through Harbor's async ``BaseEnvironment.exec()``
-and routing every LLM request through AReaL's proxy server without mutating
-process-wide ``os.environ``.
+Supports two system prompt styles:
+
+- ``prompt_style="clean"`` (recommended for RL): concise, tool-accurate prompt
+  with no legacy ``shell_view`` / ``block=False`` / missing-tool traps.
+- ``prompt_style="legacy_camel"``: byte-identical prompt matching
+  ``examples/terminal_bench`` (``get_developer_agent_prompt``).
+
+Exposes 4 shell tool schemas (``shell_exec``, ``shell_view``,
+``shell_write_to_process``, ``shell_write_content_to_file``) and ``<tool_call>``
+JSON/XML parse-error recovery while executing commands natively through Harbor's
+async ``BaseEnvironment.exec()`` and routing every LLM request through AReaL's
+proxy server without mutating process-wide ``os.environ``.
 """
 
 from __future__ import annotations
@@ -186,18 +191,18 @@ You are a Linux software engineering agent operating inside an isolated Docker c
 
 Your goal is to fully solve the user's task and verify the final result inside the container.
 
-Available tools (use ONLY these 4 tool names and follow their exact JSON/XML schemas):
-- `shell_exec(id, command, block=True)`: Run a shell command in a persistent session.
-  - ALWAYS keep `block=True` (default) for regular commands, package installs (`apt-get`, `pip`, `uv`), compilation, scripts, and tests.
-  - Use `block=False` ONLY for long-running background daemons/servers that never exit on their own.
-- `shell_write_content_to_file(file_path, content)`: Write or overwrite a file cleanly using absolute paths.
-- `shell_view(id)`: Read output of a background command previously started with `block=False`. NEVER call `shell_view` on a session unless you already started a background command in that session.
-- `shell_write_to_process(id, input)`: Send stdin to an interactive background process.
+Available tools (use ONLY these 4 tool names and pass ONLY the parameter names defined in their schemas):
+- `shell_exec`: Run a shell command in a persistent session. Parameters: `id` (string), `command` (string), optional `block` (boolean, default `true`).
+  - Keep `block` set to `true` (or omit `block`) for regular commands, package installs (`apt-get`, `pip`, `uv`), compilation, scripts, and tests.
+  - Set `block` to `false` ONLY for long-running background daemons/servers that never exit on their own.
+- `shell_write_content_to_file`: Write or overwrite a file cleanly using absolute paths. Parameters: `file_path` (string), `content` (string).
+- `shell_view`: Read output of a background command previously started with `block` set to `false`. Parameters: `id` (string). NEVER call `shell_view` on a session unless you already started a background command in that session.
+- `shell_write_to_process`: Send stdin or a follow-up command to an interactive background process. Parameters: `id` (string), `command` (string).
 
 Workflow rules:
-1. Start by inspecting the workspace (`pwd`, `ls -la`, and relevant files) with `shell_exec` (`block=True`).
+1. Start by inspecting the workspace (`pwd`, `ls -la`, and relevant files) with blocking `shell_exec`.
 2. Plan concisely before calling tools; avoid redundant or unverified edits.
-3. After every `shell_write_content_to_file`, immediately execute and test the script/output with `shell_exec` (`block=True`) before modifying it again.
+3. After every `shell_write_content_to_file`, immediately execute and test the script/output with blocking `shell_exec` before modifying it again.
 4. Check all requirements from the task instruction (exact file paths, formats, permissions, edge cases, and non-empty outputs).
 5. Once your verification checks confirm the task is completely solved, stop calling tools and provide a brief final summary.
 """
@@ -277,6 +282,23 @@ class CamelHarborOptions(AgentOptions):
 def _safe_session_id(session_id: str) -> str:
     cleaned = _SAFE_SESSION_RE.sub("_", str(session_id or "default")).strip("_")
     return (cleaned or "default")[:48]
+
+
+def _coerce_bool(value: Any, *, default: bool = True) -> bool:
+    """Safely parse booleans from LLM tool arguments (including string ``"false"``)."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("false", "0", "no", "off", ""):
+            return False
+        if norm in ("true", "1", "yes", "on"):
+            return True
+    return default
 
 
 def detect_tool_call_parse_error(content: str) -> str | None:
@@ -437,7 +459,7 @@ class CamelHarborAgent(BaseAgent):
         if tool_name == "shell_exec":
             sid = _safe_session_id(str(arguments.get("id", "default")))
             cmd = str(arguments.get("command", ""))
-            block = bool(arguments.get("block", True))
+            block = _coerce_bool(arguments.get("block"), default=True)
             log_path = f"{_SESSION_DIR}/{sid}.log"
             cwd_path = f"{_SESSION_DIR}/{sid}.cwd"
             tmux_session = f"camel_{sid}"
@@ -505,7 +527,12 @@ class CamelHarborAgent(BaseAgent):
 
         if tool_name == "shell_write_to_process":
             sid = _safe_session_id(str(arguments.get("id", "default")))
-            cmd = str(arguments.get("command", ""))
+            raw_cmd = (
+                arguments["command"]
+                if "command" in arguments
+                else arguments.get("input", "")
+            )
+            cmd = str(raw_cmd)
             log_path = f"{_SESSION_DIR}/{sid}.log"
             cwd_path = f"{_SESSION_DIR}/{sid}.cwd"
             tmux_session = f"camel_{sid}"
