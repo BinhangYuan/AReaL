@@ -312,9 +312,18 @@ class TB1PassRatioVerifier(Verifier):
             )
 
         def _validate_and_compute_rewards() -> dict[str, float]:
+            reward_text_path = getattr(
+                self.trial_paths,
+                "reward_text_path",
+                getattr(
+                    self.trial_paths,
+                    "reward_txt_path",
+                    self.trial_paths.verifier_dir / "reward.txt",
+                ),
+            )
             raw_binary = validate_raw_tb1_reward_files(
                 self.trial_paths.reward_json_path,
-                self.trial_paths.reward_txt_path,
+                reward_text_path,
             )
             if raw_binary is not None:
                 base_binary = raw_binary

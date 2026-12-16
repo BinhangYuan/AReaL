@@ -1481,29 +1481,24 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(res_full["all_passed"], 1.0)
 
             # 3. TB1PassRatioVerifier.verify() writes reward.json with authoritative binary verdict
-            verifier_dir = root / "verifier"
-            verifier_dir.mkdir()
-            stdout_path = verifier_dir / "test-stdout.txt"
-            reward_json_path = verifier_dir / "reward.json"
-            reward_txt_path = verifier_dir / "reward.txt"
+            from harbor.models.trial.paths import TrialPaths
 
-            fake_trial_paths = SimpleNamespace(
-                verifier_dir=verifier_dir,
-                test_stdout_path=stdout_path,
-                reward_json_path=reward_json_path,
-                reward_txt_path=reward_txt_path,
-            )
+            trial_paths = TrialPaths(trial_dir=root)
+            trial_paths.mkdir()
+            stdout_path = trial_paths.test_stdout_path
+            reward_json_path = trial_paths.reward_json_path
+            reward_text_path = trial_paths.reward_text_path
 
             verifier = TB1PassRatioVerifier(
                 task=SimpleNamespace(),  # type: ignore[arg-type]
-                trial_paths=fake_trial_paths,  # type: ignore[arg-type]
+                trial_paths=trial_paths,
                 environment=SimpleNamespace(),  # type: ignore[arg-type]
                 parser_name="pytest",
             )
 
             async def fake_super_verify(self_arg):
                 stdout_path.write_text("==== 2 passed, 2 failed in 0.20s ====\n")
-                reward_txt_path.write_text("0\n")
+                reward_text_path.write_text("0\n")
                 return VerifierResult(rewards={"reward": 0.0})
 
             with patch.object(Verifier, "verify", fake_super_verify):
@@ -1906,7 +1901,7 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(HAS_AREAL_CLI, "areal/omegaconf not installed")
     def test_example_yaml_configs_load_with_harbor_ppo_config(self) -> None:
-        from examples.harbor.train import HarborPPOConfig
+        from examples.harbor.ppo_config import HarborPPOConfig
 
         from areal.api.cli_args import load_expr_config
 
@@ -2643,6 +2638,7 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
     async def test_a2_tb1_verifier_raw_binary_json_booleans_and_preclean(self) -> None:
+        from harbor.models.trial.paths import TrialPaths
         from harbor.models.verifier.result import VerifierResult
         from harbor.verifier.verifier import (
             RewardFileEmptyError,
@@ -2656,11 +2652,12 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
         )
 
         with tempfile.TemporaryDirectory() as tmp:
-            vdir = Path(tmp) / "verifier"
-            vdir.mkdir()
-            reward_json = vdir / "reward.json"
-            reward_txt = vdir / "reward.txt"
-            stdout_path = vdir / "test-stdout.txt"
+            trial_paths = TrialPaths(trial_dir=Path(tmp))
+            trial_paths.mkdir()
+            vdir = trial_paths.verifier_dir
+            reward_json = trial_paths.reward_json_path
+            reward_txt = trial_paths.reward_text_path
+            stdout_path = trial_paths.test_stdout_path
             ctrf_path = vdir / "ctrf.json"
 
             # 1. Raw JSON booleans MUST be rejected BEFORE Pydantic coercion!
@@ -2671,15 +2668,9 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     validate_raw_tb1_reward_files(reward_json, reward_txt)
 
-                fake_paths = SimpleNamespace(
-                    verifier_dir=vdir,
-                    reward_json_path=reward_json,
-                    reward_txt_path=reward_txt,
-                    test_stdout_path=stdout_path,
-                )
                 verifier = TB1PassRatioVerifier(
                     task=SimpleNamespace(),  # type: ignore[arg-type]
-                    trial_paths=fake_paths,  # type: ignore[arg-type]
+                    trial_paths=trial_paths,
                     environment=SimpleNamespace(),  # type: ignore[arg-type]
                 )
 
@@ -2713,15 +2704,9 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
             ctrf_path.write_text(
                 json.dumps({"results": {"summary": {"tests": 3, "passed": 3}}})
             )
-            fake_paths = SimpleNamespace(
-                verifier_dir=vdir,
-                reward_json_path=reward_json,
-                reward_txt_path=reward_txt,
-                test_stdout_path=stdout_path,
-            )
             verifier = TB1PassRatioVerifier(
                 task=SimpleNamespace(),  # type: ignore[arg-type]
-                trial_paths=fake_paths,  # type: ignore[arg-type]
+                trial_paths=trial_paths,
                 environment=SimpleNamespace(),  # type: ignore[arg-type]
             )
 
