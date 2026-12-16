@@ -20,14 +20,16 @@ import re
 import sys
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 _XML_FUNCTION_BLOCK_RE = re.compile(
     r"\A<function=([^>\s]+)>\s*(.*?)\s*</function>\Z",
     re.DOTALL,
 )
-_SESSION_SLOT_RE = re.compile(r"^[^:\s]+:(\d+)(?::[^-\s]+)?-")
+_SESSION_SLOT_RE = re.compile(
+    r"(?P<owner>[^:\s]+):(?P<slot>[0-9]+)(?::[^:\s]+)?-[^:\s]+"
+)
 _CONTEXT_OVERFLOW_SESSION_RE = re.compile(
     r"Session\s+([^\s]+)\s+exceeded its context window"
 )
@@ -41,8 +43,8 @@ def parse_session_repeat_slot(session_id: str | None) -> int | None:
     """
     if not session_id:
         return None
-    m = _SESSION_SLOT_RE.match(str(session_id).strip())
-    return int(m.group(1)) if m else None
+    m = _SESSION_SLOT_RE.fullmatch(session_id)
+    return int(m["slot"]) if m else None
 
 
 def parse_main_log_context_overflow_sessions(
@@ -110,11 +112,14 @@ def _load_expected_task_ids_file(path: str | Path) -> list[str]:
     p = Path(path).expanduser().resolve()
     if not p.is_file():
         raise FileNotFoundError(f"Expected eval tasks file does not exist: {p}")
-    return [
+    tasks = [
         line.strip()
         for line in p.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
+    if not tasks or len(set(tasks)) != len(tasks):
+        raise ValueError(f"Expected a nonempty list of unique task IDs in {p}")
+    return tasks
 
 
 def _extract_gen_texts(rec: dict[str, Any]) -> list[str]:
@@ -221,8 +226,9 @@ def detect_collapse_warnings(
         rep_rate = float(row.get("repetition_rate") or 0.0)
         mal_rate = float(row.get("malformed_tool_call_rate") or 0.0)
         turns = float(row.get("mean_turns") or 1.0)
-        full_pass = float(row.get("full_pass_rate") or 0.0)
-        peak_full_pass = max(peak_full_pass, full_pass)
+        full_pass = row.get("full_pass_rate")
+        if full_pass is not None:
+            peak_full_pass = max(peak_full_pass, full_pass)
 
         if rep_rate >= 0.25:
             warnings.append(
@@ -377,6 +383,42 @@ def load_harbor_trial_rewards(trials_dir: str | Path) -> list[dict[str, Any]]:
     return found
 
 
+def _finite_grade(value: Any) -> bool:
+    return type(value) in (int, float) and abs(value) <= sys.float_info.max
+
+
+def _grade_error(row: dict[str, Any]) -> str | None:
+    """Check all grade inputs before scoring or reconstructing admission."""
+    if not _finite_grade(row.get("reward")):
+        return "reward must be a finite number"
+    if row.get("original_reward") is not None and not _finite_grade(
+        row["original_reward"]
+    ):
+        return "original_reward must be a finite number or null"
+    metadata = row.get("metadata")
+    if metadata is None:
+        return None
+    if not isinstance(metadata, dict):
+        return "metadata must be an object or null"
+    grades = metadata.get("harbor_rewards")
+    if grades is None:
+        return None
+    if not isinstance(grades, dict):
+        return "metadata.harbor_rewards must be an object or null"
+    for key in ("all_passed", "pass_ratio"):
+        if key in grades and not _finite_grade(grades[key]):
+            return f"metadata.harbor_rewards.{key} must be a finite number"
+    return None
+
+
+def _session_id(row: dict[str, Any]) -> str:
+    metadata = row.get("metadata")
+    sid = row.get("session_id")
+    if not sid and isinstance(metadata, dict):
+        sid = metadata.get("session_id")
+    return sid.strip() if isinstance(sid, str) else ""
+
+
 def summarize_eval_rollouts(
     eval_rollout_dir: str | Path,
     *,
@@ -400,44 +442,43 @@ def summarize_eval_rollouts(
     )
     for vdir in version_dirs:
         v = int(vdir.name)
-        raw_by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        raw_rows: list[dict[str, Any]] = []
+        ckpt_errors: list[str] = []
+        seen_sids: set[str] = set()
+        duplicate_sessions: list[str] = []
+        invalid_grades = 0
+        raw_count = 0
+        by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        all_rows: list[dict[str, Any]] = []
         for jf in sorted(vdir.glob("*.jsonl")):
             with jf.open(encoding="utf-8") as f:
-                for line in f:
-                    text = line.strip()
-                    if not text:
+                for line_no, line in enumerate(f, 1):
+                    if not line.strip():
                         continue
-                    rec = json.loads(text)
+                    rec = json.loads(line)
+                    raw_count += 1
+                    error = _grade_error(rec)
+                    if error:
+                        invalid_grades += 1
+                        ckpt_errors.append(
+                            f"eval v{v} group {rec.get('task_id', jf.stem)} at {jf}:{line_no}: {error}."
+                        )
+                    sid = _session_id(rec)
+                    if sid:
+                        if sid in seen_sids:
+                            duplicate_sessions.append(sid)
+                            continue
+                        seen_sids.add(sid)
+                    if error:
+                        continue
                     meta = rec.get("metadata") or {}
                     tname = str(
                         meta.get("harbor_task_id") or rec.get("task_id") or jf.stem
                     )
-                    raw_by_task[tname].append(rec)
-                    raw_rows.append(rec)
-        if not raw_rows:
+                    by_task[tname].append(rec)
+                    all_rows.append(rec)
+        if not raw_count:
             continue
 
-        # Record duplicates BEFORE deduplication so duplicate sessions fail audit.
-        seen_sids: set[str] = set()
-        duplicate_sessions: list[str] = []
-        by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        all_rows: list[dict[str, Any]] = []
-        for tname, rows in sorted(raw_by_task.items()):
-            for rec in rows:
-                sid = rec.get("session_id") or (rec.get("metadata") or {}).get(
-                    "session_id"
-                )
-                if sid is not None:
-                    sid_str = str(sid)
-                    if sid_str in seen_sids:
-                        duplicate_sessions.append(sid_str)
-                        continue
-                    seen_sids.add(sid_str)
-                by_task[tname].append(rec)
-                all_rows.append(rec)
-
-        ckpt_errors: list[str] = []
         if duplicate_sessions:
             ckpt_errors.append(
                 f"eval v{v}: found {len(duplicate_sessions)} duplicate session_id(s): "
@@ -468,15 +509,17 @@ def summarize_eval_rollouts(
             )
 
         def _row_effective_pass(r: dict[str, Any]) -> float:
-            return 1.0 if float(r.get("reward", 0.0)) >= 1.0 - 1e-6 else 0.0
+            return 1.0 if float(r["reward"]) >= 1.0 - 1e-6 else 0.0
 
         def _row_verifier_pass(r: dict[str, Any]) -> float:
             hrew = (r.get("metadata") or {}).get("harbor_rewards") or {}
-            ap = float(hrew.get("all_passed", r.get("reward", 0.0)))
+            ap = float(hrew.get("all_passed", r["reward"]))
             return 1.0 if ap >= 1.0 - 1e-6 else 0.0
 
         # Validate per-task repeat counts and original repeat slots.
-        target_repeats = expected_repeats or max(len(rs) for rs in by_task.values())
+        target_repeats = expected_repeats or max(
+            (len(rs) for rs in by_task.values()), default=0
+        )
         incomplete_tasks: dict[str, int] = {}
         extra_attempt_tasks: dict[str, int] = {}
         slot_mismatches: list[str] = []
@@ -490,11 +533,16 @@ def summarize_eval_rollouts(
 
             slots_map: dict[int, float] = {}
             duplicate_slots: list[int] = []
-            for idx_pos, r in enumerate(rs):
-                sid = r.get("session_id") or (r.get("metadata") or {}).get("session_id")
-                parsed_slot = parse_session_repeat_slot(str(sid) if sid else None)
-                sample_idx_raw = r.get("sample_idx")
-                sample_idx = int(sample_idx_raw) if sample_idx_raw is not None else None
+            for r in rs:
+                parsed_slot = parse_session_repeat_slot(_session_id(r))
+                sample_idx = r.get("sample_idx")
+                if sample_idx is not None and (
+                    type(sample_idx) is not int or sample_idx < 0
+                ):
+                    ckpt_errors.append(
+                        f"eval v{v}: task {tname!r} has invalid sample_idx."
+                    )
+                    continue
                 if (
                     parsed_slot is not None
                     and sample_idx is not None
@@ -503,11 +551,12 @@ def summarize_eval_rollouts(
                     slot_mismatches.append(
                         f"{tname}(sid_slot={parsed_slot},sample_idx={sample_idx})"
                     )
-                slot = (
-                    parsed_slot
-                    if parsed_slot is not None
-                    else (sample_idx if sample_idx is not None else idx_pos)
-                )
+                slot = parsed_slot if parsed_slot is not None else sample_idx
+                if slot is None:
+                    ckpt_errors.append(
+                        f"eval v{v}: task {tname!r} lacks a session repeat slot and sample_idx."
+                    )
+                    continue
                 if slot in slots_map:
                     duplicate_slots.append(slot)
                 else:
@@ -517,13 +566,12 @@ def summarize_eval_rollouts(
                     f"eval v{v}: task {tname!r} has duplicate repeat slot(s) "
                     f"{sorted(set(duplicate_slots))}."
                 )
-            if expected_repeats is not None:
-                expected_slot_set = set(range(expected_repeats))
-                if set(slots_map.keys()) != expected_slot_set:
-                    ckpt_errors.append(
-                        f"eval v{v}: task {tname!r} has repeat slots "
-                        f"{sorted(slots_map.keys())}, expected {sorted(expected_slot_set)}."
-                    )
+            expected_slot_set = set(range(target_repeats))
+            if set(slots_map) != expected_slot_set:
+                ckpt_errors.append(
+                    f"eval v{v}: task {tname!r} has repeat slots "
+                    f"{sorted(slots_map)}, expected {sorted(expected_slot_set)}."
+                )
             per_task_slots[tname] = slots_map
 
         if incomplete_tasks:
@@ -563,14 +611,7 @@ def summarize_eval_rollouts(
         # Compute repeat-wise means and SE strictly across complete original slots.
         expected_slot_indices = list(range(target_repeats))
         repeat_means: list[float] = []
-        complete_slots = (
-            not incomplete_tasks
-            and not missing_expected_tasks
-            and all(
-                all(slot in per_task_slots[t] for slot in expected_slot_indices)
-                for t in by_task
-            )
-        )
+        complete_slots = not ckpt_errors
         if complete_slots:
             for slot in expected_slot_indices:
                 vals = [per_task_slots[t][slot] for t in sorted(by_task)]
@@ -593,25 +634,18 @@ def summarize_eval_rollouts(
                     or ""
                 ),
                 "session_id": r.get("session_id"),
-                "effective_reward": float(r.get("reward", 0.0)),
+                "effective_reward": float(r["reward"]),
                 "verifier_all_passed": _row_verifier_pass(r),
             }
             for r in all_rows
             if abs(_row_effective_pass(r) - _row_verifier_pass(r)) > 1e-6
         ]
-        eval_overflow_events = sum(
-            1
-            for r in all_rows
-            if str(
-                r.get("session_id") or (r.get("metadata") or {}).get("session_id") or ""
-            )
-            in overflow_ids
-        )
+        eval_overflow_events = len(seen_sids & overflow_ids)
 
         pass_ratios = [
             float(
                 ((r.get("metadata") or {}).get("harbor_rewards") or {}).get(
-                    "pass_ratio", r.get("reward", 0.0)
+                    "pass_ratio", r["reward"]
                 )
             )
             for r in all_rows
@@ -630,33 +664,97 @@ def summarize_eval_rollouts(
             )
             for tname, rs in sorted(by_task.items())
         }
+
+        # Never publish a score computed by dropping ungraded attempts.
+        def _score(value: float) -> float | None:
+            return None if invalid_grades else round(value, 6)
+
         checkpoints.append(
             {
                 "update": v,
                 "n_tasks": len(by_task),
                 "n_rollouts": len(all_rows),
-                "n_raw_rollouts": len(raw_rows),
+                "n_raw_rollouts": raw_count,
                 "duplicate_session_count": len(duplicate_sessions),
+                "invalid_grade_count": invalid_grades,
                 "incomplete_tasks": incomplete_tasks,
                 "extra_attempt_tasks": extra_attempt_tasks,
                 "missing_expected_tasks": missing_expected_tasks,
                 "unexpected_tasks": unexpected_tasks,
                 "complete_repeats": complete_slots,
                 "repeat_pass1": [round(x, 6) for x in repeat_means],
-                "mean_pass1": round(equal_task_pass1, 6),
-                "equal_task_pass1": round(equal_task_pass1, 6),
-                "pooled_pass1": round(pooled_pass1, 6),
-                "verifier_pass1": round(verifier_pass1, 6),
-                "se_pass1": round(se_pass1, 6),
-                "mean_pass_ratio": round(sum(pass_ratios) / len(pass_ratios), 6),
+                "mean_pass1": _score(equal_task_pass1),
+                "equal_task_pass1": _score(equal_task_pass1),
+                "pooled_pass1": _score(pooled_pass1),
+                "verifier_pass1": _score(verifier_pass1),
+                "se_pass1": round(se_pass1, 6) if complete_slots else None,
+                "mean_pass_ratio": _score(sum(pass_ratios) / len(pass_ratios))
+                if pass_ratios
+                else None,
                 "mean_turns": round(sum(turns) / len(turns), 2) if turns else 1.0,
-                "reward_override_count": len(eval_overrides),
+                "reward_override_count": None
+                if invalid_grades
+                else len(eval_overrides),
                 "context_overflow_event_count": eval_overflow_events,
-                "per_task": per_task,
+                "per_task": {} if invalid_grades else per_task,
                 "audit_errors": ckpt_errors,
             }
         )
     return checkpoints
+
+
+def _check_concat_exports(
+    groups: dict[int | str, list[dict[str, Any]]],
+    tracer: dict[int, dict[str, Any]] | None,
+) -> list[str]:
+    """Validate one export per proxy session and original submission slot.
+
+    The tracer uses its own integer session IDs. Join by submission task_id
+    and use proxy IDs for slot checks. Training sample_idx is re-numbered
+    when rejected members disappear from the exported batch.
+    """
+    errors: list[str] = []
+    sessions: set[str] = set()
+    for tid, rows in groups.items():
+        trace = tracer.get(tid) if tracer is not None and isinstance(tid, int) else None
+        requested = int(trace["requested_slots"]) if trace is not None else None
+        if requested is not None and len(rows) > requested:
+            errors.append(
+                f"Train group {tid} exported {len(rows)} rows for {requested} requested slots."
+            )
+        slots: set[int] = set()
+        for row in rows:
+            sid = _session_id(row)
+            if not sid:
+                if tracer is not None:
+                    errors.append(f"Train group {tid} has a missing session_id.")
+                continue
+            if sid in sessions:
+                errors.append(f"Train group {tid} has duplicate session_id {sid!r}.")
+            sessions.add(sid)
+            match = _SESSION_SLOT_RE.fullmatch(sid)
+            if match:
+                slot = int(match["slot"])
+                if match["owner"] != str(tid):
+                    errors.append(
+                        f"Train session {sid!r} does not belong to group {tid}."
+                    )
+            elif requested == 1 and re.fullmatch(rf"{tid}(?::[^:\s-]+)?-[^:\s]+", sid):
+                # Without a sample index, the proxy appends only the optional
+                # retry ID. Numeric slots are always handled above.
+                slot = 0
+            else:
+                if tracer is not None:
+                    errors.append(
+                        f"Train group {tid} has malformed session_id {sid!r}."
+                    )
+                continue
+            if slot in slots:
+                errors.append(f"Train group {tid} exported duplicate slot {slot}.")
+            if requested is not None and slot >= requested:
+                errors.append(f"Train group {tid} exported out-of-range slot {slot}.")
+            slots.add(slot)
+    return errors
 
 
 def audit_rollouts(
@@ -669,8 +767,11 @@ def audit_rollouts(
     session_tracer_groups: dict[int, dict[str, Any]] | None = None,
     overflow_session_ids: set[str] | None = None,
     min_reward_spread: float = 1e-6,
+    export_style: Literal["concat", "individual"] = "concat",
 ) -> dict[str, Any]:
     """Validate rollout integrity, reconcile populations, and detect RL collapse."""
+    if export_style not in ("concat", "individual"):
+        raise ValueError(f"Unknown export style: {export_style!r}")
     if not records:
         return {
             "passed": False,
@@ -685,21 +786,33 @@ def audit_rollouts(
     by_version: dict[int, list[dict[str, Any]]] = defaultdict(list)
     overflow_ids = overflow_session_ids or set()
 
+    def _group_key(row: dict[str, Any]) -> int | str:
+        tid = row.get("task_id")
+        if isinstance(tid, int) or (isinstance(tid, str) and tid.isdigit()):
+            return int(tid)
+        return f"file:{row.get('_source_file', '')}"
+
+    invalid_versions: set[int] = set()
+    invalid_groups: set[int | str] = set()
     non_finite_rewards = 0
     zero_completion_rows = 0
     invalid_seqlen_rows = 0
 
-    for rec in records:
+    for index, rec in enumerate(records, 1):
         v = int(rec.get("_version_dir", rec.get("tail_version", -1)))
+        error = _grade_error(rec)
+        if error:
+            group = _group_key(rec)
+            invalid_versions.add(v)
+            invalid_groups.add(group)
+            if not _finite_grade(rec.get("reward")):
+                non_finite_rewards += 1
+            errors.append(
+                f"Train v{v} group {group} at {rec.get('_source_file', '<input>')}:"
+                f"{rec.get('_line_no', index)}: {error}."
+            )
+        # Keep every export for raw counts and slot reconciliation.
         by_version[v].append(rec)
-
-        reward = rec.get("reward")
-        if (
-            reward is None
-            or not isinstance(reward, (int, float))
-            or not math.isfinite(float(reward))
-        ):
-            non_finite_rewards += 1
 
         seqlen = int(rec.get("seqlen") or 0)
         prompt_len = int(rec.get("prompt_len") or 0)
@@ -709,10 +822,6 @@ def audit_rollouts(
         if not completion:
             zero_completion_rows += 1
 
-    if non_finite_rewards > 0:
-        errors.append(
-            f"Found {non_finite_rewards} rollout rows with missing/non-finite reward."
-        )
     if invalid_seqlen_rows > 0:
         errors.append(
             f"Found {invalid_seqlen_rows} rollout rows with seqlen <= prompt_len (no trainable tokens)."
@@ -745,20 +854,23 @@ def audit_rollouts(
 
     def _admission_reward(r: dict[str, Any]) -> float:
         orig = r.get("original_reward")
-        if isinstance(orig, (int, float)) and math.isfinite(float(orig)):
-            return float(orig)
-        return float(r.get("reward", 0.0))
+        return float(r["reward"] if orig is None else orig)
 
     def _verifier_all_passed(r: dict[str, Any]) -> float:
         hrew = (r.get("metadata") or {}).get("harbor_rewards") or {}
-        if "all_passed" in hrew and math.isfinite(float(hrew["all_passed"])):
-            return 1.0 if float(hrew["all_passed"]) >= 1.0 - 1e-6 else 0.0
-        return 1.0 if float(r.get("reward", 0.0)) >= 1.0 - 1e-6 else 0.0
+        return 1.0 if hrew.get("all_passed", r["reward"]) >= 1.0 - 1e-6 else 0.0
 
     def _effective_all_passed(r: dict[str, Any]) -> float:
-        return 1.0 if float(r.get("reward", 0.0)) >= 1.0 - 1e-6 else 0.0
+        return 1.0 if r["reward"] >= 1.0 - 1e-6 else 0.0
 
     def _classify_group(grp_rows: list[dict[str, Any]]) -> str:
+        if export_style == "individual" and session_tracer_groups and grp_rows:
+            # Individual turns are not independent attempts. Use the recorded
+            # decision, since the TB1 mixed-group rule does not apply here.
+            tid = str(grp_rows[0].get("task_id"))
+            if tid.isdigit() and int(tid) in session_tracer_groups:
+                status = session_tracer_groups[int(tid)].get("status")
+                return "accepted" if status == "accepted" else "rejected_other"
         vals = [_admission_reward(r) for r in grp_rows]
         if not vals:
             return "empty"
@@ -773,12 +885,8 @@ def audit_rollouts(
     per_version: list[dict[str, Any]] = []
     for idx, v in enumerate(sorted_versions):
         rows = by_version[v]
-        valid_rewards = [
-            float(r["reward"])
-            for r in rows
-            if isinstance(r.get("reward"), (int, float))
-            and math.isfinite(float(r["reward"]))
-        ]
+        # Never report a score or group decision from a partial population.
+        complete = v not in invalid_versions
         prompt_lens = [int(r.get("prompt_len") or 0) for r in rows]
         comp_lens = [
             max(0, int(r.get("seqlen") or 0) - int(r.get("prompt_len") or 0))
@@ -792,12 +900,7 @@ def audit_rollouts(
         v_groups: dict[int | str, list[dict[str, Any]]] = defaultdict(list)
 
         for r in rows:
-            tid_key = (
-                int(r["task_id"])
-                if isinstance(r.get("task_id"), int)
-                or (isinstance(r.get("task_id"), str) and str(r["task_id"]).isdigit())
-                else f"file:{r.get('_source_file', '')}"
-            )
+            tid_key = _group_key(r)
             v_groups[tid_key].append(r)
             exported_groups[tid_key].append(r)
 
@@ -814,16 +917,12 @@ def audit_rollouts(
             if _has_malformed_tool_call(gen_texts):
                 malformed_tool_rows += 1
 
-            sid = str(
-                r.get("session_id") or (r.get("metadata") or {}).get("session_id") or ""
-            )
+            sid = _session_id(r)
             if sid and sid in overflow_ids:
                 v_overflow_events += 1
                 total_context_overflow_events += 1
 
-            if isinstance(r.get("reward"), (int, float)) and math.isfinite(
-                float(r["reward"])
-            ):
+            if complete:
                 vp = _verifier_all_passed(r)
                 ep = _effective_all_passed(r)
                 if vp >= 1.0 - 1e-6:
@@ -850,19 +949,16 @@ def audit_rollouts(
         v_rej_all1 = 0
         v_rej_other = 0
         v_acc_rows = 0
-        for grp_rows in v_groups.values():
+        for grp_rows in v_groups.values() if complete else ():
             status = _classify_group(grp_rows)
             if status == "accepted":
                 v_acc_groups += 1
                 v_acc_rows += len(grp_rows)
                 for r in grp_rows:
-                    if isinstance(r.get("reward"), (int, float)) and math.isfinite(
-                        float(r["reward"])
-                    ):
-                        if _verifier_all_passed(r) >= 1.0 - 1e-6:
-                            accepted_verifier_passes += 1
-                        if _effective_all_passed(r) >= 1.0 - 1e-6:
-                            accepted_effective_passes += 1
+                    if _verifier_all_passed(r) >= 1.0 - 1e-6:
+                        accepted_verifier_passes += 1
+                    if _effective_all_passed(r) >= 1.0 - 1e-6:
+                        accepted_effective_passes += 1
             elif status == "rejected_all0":
                 v_rej_all0 += 1
             elif status == "rejected_all1":
@@ -875,56 +971,44 @@ def audit_rollouts(
         total_rejected_other_groups += v_rej_other
         total_accepted_exported_rows += v_acc_rows
 
-        mean_reward = sum(valid_rewards) / len(valid_rewards) if valid_rewards else 0.0
-        pass_ratio_vals = [
-            float(hrew["pass_ratio"])
-            for r in rows
-            for hrew in [(r.get("metadata") or {}).get("harbor_rewards") or {}]
-            if "pass_ratio" in hrew and math.isfinite(float(hrew["pass_ratio"]))
-        ]
-        mean_pass_ratio = (
-            sum(pass_ratio_vals) / len(pass_ratio_vals)
-            if pass_ratio_vals
-            else mean_reward
-        )
-        verifier_pass_flags = [
-            _verifier_all_passed(r)
-            for r in rows
-            if isinstance(r.get("reward"), (int, float))
-            and math.isfinite(float(r["reward"]))
-        ]
-        effective_pass_flags = [
-            _effective_all_passed(r)
-            for r in rows
-            if isinstance(r.get("reward"), (int, float))
-            and math.isfinite(float(r["reward"]))
-        ]
-        verifier_full_pass_rate = (
-            sum(verifier_pass_flags) / len(verifier_pass_flags)
-            if verifier_pass_flags
-            else 0.0
-        )
-        effective_full_pass_rate = (
-            sum(effective_pass_flags) / len(effective_pass_flags)
-            if effective_pass_flags
-            else 0.0
-        )
+        mean_reward = mean_pass_ratio = verifier_full_pass_rate = (
+            effective_full_pass_rate
+        ) = None
+        if complete:
+            mean_reward = round(sum(r["reward"] for r in rows) / len(rows), 6)
+            pass_ratio_vals = [
+                hrew["pass_ratio"]
+                for r in rows
+                for hrew in [(r.get("metadata") or {}).get("harbor_rewards") or {}]
+                if "pass_ratio" in hrew
+            ]
+            mean_pass_ratio = (
+                round(sum(pass_ratio_vals) / len(pass_ratio_vals), 6)
+                if pass_ratio_vals
+                else mean_reward
+            )
+            verifier_full_pass_rate = round(
+                sum(map(_verifier_all_passed, rows)) / len(rows), 6
+            )
+            effective_full_pass_rate = round(
+                sum(map(_effective_all_passed, rows)) / len(rows), 6
+            )
         row_entry: dict[str, Any] = {
             "version": v,
             "num_records": len(rows),
             "unique_task_ids": len(v_groups),
-            "accepted_groups": v_acc_groups,
-            "accepted_group_exported_rows": v_acc_rows,
-            "rejected_all0_groups": v_rej_all0,
-            "rejected_all1_groups": v_rej_all1,
-            "rejected_other_groups": v_rej_other,
-            "mean_reward": round(mean_reward, 6),
-            "effective_reward_mean": round(mean_reward, 6),
-            "mean_pass_ratio": round(mean_pass_ratio, 6),
-            "full_pass_rate": round(effective_full_pass_rate, 6),
-            "effective_full_pass_rate": round(effective_full_pass_rate, 6),
-            "verifier_full_pass_rate": round(verifier_full_pass_rate, 6),
-            "reward_override_count": v_overrides,
+            "accepted_groups": v_acc_groups if complete else None,
+            "accepted_group_exported_rows": v_acc_rows if complete else None,
+            "rejected_all0_groups": v_rej_all0 if complete else None,
+            "rejected_all1_groups": v_rej_all1 if complete else None,
+            "rejected_other_groups": v_rej_other if complete else None,
+            "mean_reward": mean_reward,
+            "effective_reward_mean": mean_reward,
+            "mean_pass_ratio": mean_pass_ratio,
+            "full_pass_rate": effective_full_pass_rate,
+            "effective_full_pass_rate": effective_full_pass_rate,
+            "verifier_full_pass_rate": verifier_full_pass_rate,
+            "reward_override_count": v_overrides if complete else None,
             "context_overflow_event_count": v_overflow_events,
             "mean_prompt_len": round(sum(prompt_lens) / len(prompt_lens), 2),
             "mean_completion_len": round(sum(comp_lens) / len(comp_lens), 2),
@@ -950,15 +1034,34 @@ def audit_rollouts(
     requested_slots: int | None = None
     zero_row_submitted_groups: list[int] = []
     tracer_reconciliation: dict[str, Any] | None = None
+    export_errors = (
+        _check_concat_exports(exported_groups, session_tracer_groups)
+        if export_style == "concat"
+        else []
+    )
     if session_tracer_groups is not None:
         requested_slots = sum(
             int(g["requested_slots"]) for g in session_tracer_groups.values()
         )
         exported_int_tids = {k for k in exported_groups if isinstance(k, int)}
         tracer_tids = set(session_tracer_groups.keys())
+        untraced = sorted(str(t) for t in exported_groups if t not in tracer_tids)
+        if untraced:
+            export_errors.append(
+                f"Exported {len(untraced)} group(s) missing from session tracer: {untraced[:5]}."
+            )
         zero_row_submitted_groups = sorted(tracer_tids - exported_int_tids)
         mismatches: list[dict[str, Any]] = []
+        traced_sessions: set[str] = set()
         for tid, tgrp in sorted(session_tracer_groups.items()):
+            for session_id in tgrp.get("session_ids", []):
+                if str(session_id) in traced_sessions:
+                    export_errors.append(
+                        f"Duplicate session tracer ID {session_id} in group {tid}."
+                    )
+                traced_sessions.add(str(session_id))
+            if tid in invalid_groups:
+                continue
             tracer_status = tgrp.get("status")
             if tid in exported_groups:
                 reconstructed = (
@@ -982,14 +1085,18 @@ def audit_rollouts(
             "submitted_groups": len(session_tracer_groups),
             "requested_slots": requested_slots,
             "exported_rows": len(records),
-            "absent_slots": requested_slots - len(records),
+            "absent_slots": requested_slots - len(records)
+            if export_style == "concat" and not export_errors
+            else None,
             "zero_row_submitted_groups": zero_row_submitted_groups,
             "tracer_accepted_groups": sum(
                 1
                 for g in session_tracer_groups.values()
                 if g.get("status") == "accepted"
             ),
-            "reconstructed_accepted_groups": total_accepted_groups,
+            "reconstructed_accepted_groups": total_accepted_groups
+            if export_style == "concat" and not invalid_groups
+            else None,
             "mismatches": mismatches,
         }
         if mismatches:
@@ -997,6 +1104,8 @@ def audit_rollouts(
                 f"Session tracer disagreed with reconstructed admission on "
                 f"{len(mismatches)} group(s): {mismatches[:5]}."
             )
+
+    errors.extend(export_errors)
 
     # Propagate eval checkpoint audit errors and check exact expected checkpoints.
     if eval_checkpoints:
@@ -1012,6 +1121,8 @@ def audit_rollouts(
                 errors.append(f"Missing expected eval checkpoint(s): {missing_ckpts}.")
             if unexpected_ckpts:
                 errors.append(f"Unexpected eval checkpoint(s): {unexpected_ckpts}.")
+    elif eval_checkpoints is not None and not expected_eval_checkpoints:
+        errors.append("No evaluation checkpoints found in the supplied directory.")
     elif expected_eval_checkpoints:
         errors.append(
             f"Missing expected eval checkpoints {sorted(expected_eval_checkpoints)}: "
@@ -1023,23 +1134,42 @@ def audit_rollouts(
         "requested_slots": requested_slots,
         "exported_rows": len(records),
         "exported_groups": len(exported_groups),
-        "accepted_groups": total_accepted_groups,
-        "accepted_group_exported_rows": total_accepted_exported_rows,
-        "rejected_all0_groups": total_rejected_all0_groups,
-        "rejected_all1_groups": total_rejected_all1_groups,
-        "rejected_other_groups": total_rejected_other_groups,
+        "accepted_groups": total_accepted_groups if not invalid_groups else None,
+        "accepted_group_exported_rows": total_accepted_exported_rows
+        if not invalid_groups
+        else None,
+        "rejected_all0_groups": total_rejected_all0_groups
+        if not invalid_groups
+        else None,
+        "rejected_all1_groups": total_rejected_all1_groups
+        if not invalid_groups
+        else None,
+        "rejected_other_groups": total_rejected_other_groups
+        if not invalid_groups
+        else None,
         "zero_row_submitted_groups": zero_row_submitted_groups,
-        "exported_verifier_passes": total_verifier_passes,
-        "exported_effective_passes": total_effective_passes,
-        "accepted_verifier_passes": accepted_verifier_passes,
-        "accepted_effective_passes": accepted_effective_passes,
-        "reward_override_count": len(all_reward_overrides),
+        "exported_verifier_passes": total_verifier_passes
+        if not invalid_groups
+        else None,
+        "exported_effective_passes": total_effective_passes
+        if not invalid_groups
+        else None,
+        "accepted_verifier_passes": accepted_verifier_passes
+        if not invalid_groups
+        else None,
+        "accepted_effective_passes": accepted_effective_passes
+        if not invalid_groups
+        else None,
+        "reward_override_count": len(all_reward_overrides)
+        if not invalid_groups
+        else None,
         "context_overflow_event_count": (
             total_context_overflow_events if overflow_session_ids is not None else None
         ),
     }
     result: dict[str, Any] = {
         "passed": len(errors) == 0,
+        "export_style": export_style,
         "errors": errors,
         "collapse_warnings": collapse_warnings,
         "total_records": len(records),
@@ -1048,8 +1178,8 @@ def audit_rollouts(
         "invalid_seqlen_rows": invalid_seqlen_rows,
         "zero_completion_rows": zero_completion_rows,
         "population_summary": population_summary,
-        "reward_override_count": len(all_reward_overrides),
-        "reward_overrides": all_reward_overrides,
+        "reward_override_count": population_summary["reward_override_count"],
+        "reward_overrides": [] if invalid_groups else all_reward_overrides,
         "per_version": per_version,
     }
     if tracer_reconciliation is not None:
@@ -1115,6 +1245,7 @@ def write_audit_outputs(
             "update",
             "n_tasks",
             "n_rollouts",
+            "invalid_grade_count",
             "mean_pass1",
             "equal_task_pass1",
             "pooled_pass1",
@@ -1132,7 +1263,7 @@ def write_audit_outputs(
                 writer.writerow({k: ck.get(k, "") for k in eval_fields})
         written["eval_metrics_csv"] = str(eval_csv)
 
-    if plot_curve and rows:
+    if plot_curve and rows and summary["passed"]:
         try:
             import matplotlib
 
@@ -1192,7 +1323,7 @@ def write_audit_outputs(
                     capsize=4,
                     linewidth=2.2,
                     color="tab:blue",
-                    label="Held-out pass@1 (± SE across 3 repeats; equal-task = pooled)",
+                    label="Held-out pass@1 (± SE across repeats)",
                 )
                 ax0.plot(
                     ex,
@@ -1372,6 +1503,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional comma-separated list of exact expected eval checkpoint updates (e.g. 0,5,10,15,20,25).",
     )
     parser.add_argument(
+        "--export-style",
+        choices=("concat", "individual"),
+        default="concat",
+        help="Training export mode. Concat requires one row per surviving session.",
+    )
+    parser.add_argument(
         "--session-tracer-file",
         default="",
         help="Optional path to session_tracer/rollout/sessions-*.jsonl for population reconciliation.",
@@ -1386,7 +1523,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip matplotlib PNG generation.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.eval_rollout_dir and any(
+        (
+            args.expected_eval_tasks_file,
+            args.expected_eval_tasks,
+            args.expected_eval_repeats,
+            args.expected_eval_checkpoints,
+        )
+    ):
+        parser.error("Evaluation expectations require --eval-rollout-dir.")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1433,6 +1580,7 @@ def main(argv: list[str] | None = None) -> int:
         eval_checkpoints=eval_checkpoints,
         expected_eval_checkpoints=expected_eval_checkpoints,
         session_tracer_groups=session_tracer_groups,
+        export_style=args.export_style,
         overflow_session_ids=overflow_session_ids,
     )
     if args.trials_dir:

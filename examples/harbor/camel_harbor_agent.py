@@ -512,6 +512,21 @@ class CamelHarborAgent(BaseAgent):
             {"role": "user", "content": user_content},
         ]
 
+    async def _run_blocking_command(
+        self, environment: BaseEnvironment, command: str, timeout_hint: str
+    ) -> str:
+        deadline = asyncio.timeout(self.options.command_timeout_sec)
+        try:
+            async with deadline:
+                res = await environment.exec(command=command)
+        except TimeoutError:
+            if not deadline.expired():
+                # A backend timeout is a transport failure, not a slow command.
+                raise
+            return f"Command timed out after {self.options.command_timeout_sec}s{timeout_hint}"
+        output = (res.stdout or "") + (f"\n{res.stderr}" if res.stderr else "")
+        return f"[exit_code={res.return_code}]\n{output[:12000]}"
+
     async def _execute_tool(
         self,
         environment: BaseEnvironment,
@@ -538,18 +553,9 @@ class CamelHarborAgent(BaseAgent):
                     f"bash -lc {shlex.quote(script)} 2>&1 | tee {shlex.quote(log_path)}; "
                     "exit ${PIPESTATUS[0]}"
                 )
-                try:
-                    res = await asyncio.wait_for(
-                        environment.exec(command=wrapped),
-                        timeout=self.options.command_timeout_sec,
-                    )
-                except TimeoutError:
-                    return (
-                        f"Command timed out after {self.options.command_timeout_sec}s. "
-                        "Use block=False for long-running commands."
-                    )
-                output = (res.stdout or "") + (f"\n{res.stderr}" if res.stderr else "")
-                return f"[exit_code={res.return_code}]\n{output[:12000]}"
+                return await self._run_blocking_command(
+                    environment, wrapped, ". Use block=False for long-running commands."
+                )
 
             bg_inner = (
                 f"if [ -f {shlex.quote(cwd_path)} ]; then "
@@ -618,18 +624,9 @@ class CamelHarborAgent(BaseAgent):
                 "exit ${PIPESTATUS[0]}; "
                 f"fi"
             )
-            try:
-                res = await asyncio.wait_for(
-                    environment.exec(command=wrapped),
-                    timeout=self.options.command_timeout_sec,
-                )
-            except TimeoutError:
-                return (
-                    f"Command timed out after {self.options.command_timeout_sec}s "
-                    f"in session '{sid}'."
-                )
-            output = (res.stdout or "") + (f"\n{res.stderr}" if res.stderr else "")
-            return f"[exit_code={res.return_code}]\n{output[:12000]}"
+            return await self._run_blocking_command(
+                environment, wrapped, f" in session '{sid}'."
+            )
 
         if tool_name == "shell_write_content_to_file":
             file_path = str(arguments.get("file_path", ""))

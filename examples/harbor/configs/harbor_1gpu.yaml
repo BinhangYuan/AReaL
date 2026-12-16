@@ -38,7 +38,6 @@ harbor:
   keep_trial_artifacts: failed
   reward_key: reward
   reward_weights: {}
-  agent_timeout_as_zero: true
   container_proxy_host: ""
 
 gconfig:

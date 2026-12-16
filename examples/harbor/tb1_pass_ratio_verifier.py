@@ -30,10 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from harbor.models.verifier.result import VerifierResult
-from harbor.verifier.verifier import (
-    RewardFileEmptyError,
-    Verifier,
-)
+from harbor.verifier.verifier import Verifier
 
 logger = logging.getLogger(__name__)
 
@@ -149,49 +146,6 @@ def _validate_binary_value(value: Any, *, source: str) -> float:
     return numeric
 
 
-def validate_raw_tb1_reward_files(
-    reward_json_path: Path,
-    reward_txt_path: Path,
-) -> float | None:
-    """Read and strictly validate the raw TB1 source verdict file before coercion.
-
-    Returns ``0.0`` or ``1.0`` when a raw reward file exists on disk, or ``None``
-    when neither file exists (allowing unit-test mocks of ``super().verify()``
-    while real Harbor runs always write one of the two files).
-    """
-    if reward_json_path.is_file():
-        raw_text = reward_json_path.read_text(encoding="utf-8").strip()
-        if not raw_text:
-            raise RewardFileEmptyError(f"Reward file is empty at {reward_json_path}")
-        try:
-            payload = json.loads(raw_text)
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Invalid JSON in TB1 reward file {reward_json_path}: {exc}"
-            ) from exc
-        if not isinstance(payload, dict) or "reward" not in payload:
-            raise ValueError(
-                f"TB1 reward JSON {reward_json_path} must be a JSON object "
-                f"containing explicit 'reward' key, got {payload!r}."
-            )
-        return _validate_binary_value(payload["reward"], source=str(reward_json_path))
-
-    if reward_txt_path.is_file():
-        raw_text = reward_txt_path.read_text(encoding="utf-8").strip()
-        if not raw_text:
-            raise RewardFileEmptyError(f"Reward file is empty at {reward_txt_path}")
-        try:
-            parsed = float(raw_text)
-        except ValueError as exc:
-            raise ValueError(
-                f"TB1 reward file {reward_txt_path} must contain numeric 0 or 1, "
-                f"got {raw_text!r}."
-            ) from exc
-        return _validate_binary_value(parsed, source=str(reward_txt_path))
-
-    return None
-
-
 def preclean_verifier_dir(verifier_dir: Path) -> None:
     """Remove stale verifier output files before running ``super().verify()``.
 
@@ -294,6 +248,15 @@ class TB1PassRatioVerifier(Verifier):
         self._encourage_completion_reward = encourage_completion_reward
         self._use_pass_ratio_as_reward = use_pass_ratio_as_reward
 
+    def _parse_reward_json(self) -> dict[str, float | int]:
+        # Harbor 0.24–0.27 calls this hook before VerifierResult coerces
+        # booleans to integers. Validate the same snapshot Harbor will use.
+        rewards = super()._parse_reward_json()
+        if not isinstance(rewards, dict) or "reward" not in rewards:
+            raise ValueError("TB1 reward JSON requires an explicit 'reward' key.")
+        _validate_binary_value(rewards["reward"], source="reward.json")
+        return rewards
+
     async def verify(self) -> VerifierResult:
         # Clear any stale/agent-written verifier outputs in shared-mount Docker
         # setups before Harbor runs the verifier script (protects Harbor 0.24
@@ -311,27 +274,13 @@ class TB1PassRatioVerifier(Verifier):
                 f"Harbor Verifier, got {base_rewards!r}."
             )
 
-        def _validate_and_compute_rewards() -> dict[str, float]:
-            reward_text_path = getattr(
-                self.trial_paths,
-                "reward_text_path",
-                getattr(
-                    self.trial_paths,
-                    "reward_txt_path",
-                    self.trial_paths.verifier_dir / "reward.txt",
-                ),
-            )
-            raw_binary = validate_raw_tb1_reward_files(
-                self.trial_paths.reward_json_path,
-                reward_text_path,
-            )
-            if raw_binary is not None:
-                base_binary = raw_binary
-            else:
-                base_binary = _validate_binary_value(
-                    base_rewards["reward"], source="VerifierResult.rewards['reward']"
-                )
+        # The sandbox may keep writing to a mounted verifier directory. Use
+        # Harbor's parsed grade for both formats and never reread the verdict.
+        base_binary = _validate_binary_value(
+            base_rewards["reward"], source="VerifierResult.rewards['reward']"
+        )
 
+        def _validate_and_compute_rewards() -> dict[str, float]:
             test_output = ""
             if self.trial_paths.test_stdout_path.is_file():
                 test_output = self.trial_paths.test_stdout_path.read_text(

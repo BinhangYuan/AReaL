@@ -176,6 +176,26 @@ def install_collection_stall_watchdog(
     return state
 
 
+def resolve_min_train_items(
+    num_records: int,
+    *,
+    manifest: bool,
+    min_train_items: int,
+    batch_size: int,
+    drop_last: bool,
+) -> int:
+    """Preserve manifest indices and reject an empty training dataloader."""
+    minimum = min_train_items or (0 if manifest else batch_size)
+    if drop_last and max(num_records, minimum) < batch_size:
+        raise ValueError(
+            f"Harbor has {num_records} training rows with harbor.min_train_items="
+            f"{minimum}, below train_dataset.batch_size={batch_size}. With "
+            "drop_last=true no batch would be produced. Reduce the batch size "
+            "or explicitly raise harbor.min_train_items to allow cyclic padding."
+        )
+    return minimum
+
+
 def main(args: list[str]) -> None:
     from examples.harbor.ppo_config import HarborPPOConfig
 
@@ -256,6 +276,13 @@ def main(args: list[str]) -> None:
             seed=config.seed,
         )
 
+    min_train_items = resolve_min_train_items(
+        len(train_records),
+        manifest=bool(harbor_cfg.manifest_parquet),
+        min_train_items=harbor_cfg.min_train_items,
+        batch_size=config.train_dataset.batch_size,
+        drop_last=config.train_dataset.drop_last,
+    )
     if (
         harbor_cfg.prebuild_images
         and harbor_cfg.environment_type.strip().lower() == "docker"
@@ -269,12 +296,6 @@ def main(args: list[str]) -> None:
             )
         )
 
-    # When a manifest defines exact row order for reproducible DistributedSampler
-    # shuffling, preserve exact dataset length unless min_train_items is explicit.
-    if harbor_cfg.manifest_parquet:
-        min_train_items = harbor_cfg.min_train_items
-    else:
-        min_train_items = harbor_cfg.min_train_items or config.train_dataset.batch_size
     train_dataset = build_hf_dataset(train_records, min_items=min_train_items)
     valid_dataset = build_hf_dataset(eval_records) if eval_records else None
 
@@ -293,7 +314,10 @@ def main(args: list[str]) -> None:
     )
 
     harbor_cfg_dict = asdict(harbor_cfg)
+    # Use a fresh identity even when restarting the same experiment on warm workers.
+    run_key = f"{config.experiment_name}/{config.trial_name}/{secrets.token_hex(8)}"
     workflow_kwargs = dict(
+        run_key=run_key,
         harbor_config=harbor_cfg_dict,
         gen_args=dict(
             temperature=config.gconfig.temperature,
@@ -321,9 +345,7 @@ def main(args: list[str]) -> None:
         and config.should_accept_fn.strip().endswith("filter_mixed_reward_group")
         and "run_key" not in dynamic_filter_kwargs
     ):
-        dynamic_filter_kwargs["run_key"] = (
-            f"{config.experiment_name}/{config.trial_name}"
-        )
+        dynamic_filter_kwargs["run_key"] = run_key
 
     with PPOTrainer(
         config,

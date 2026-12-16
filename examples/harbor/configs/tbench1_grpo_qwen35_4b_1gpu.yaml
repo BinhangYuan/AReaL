@@ -71,12 +71,11 @@ harbor:
   keep_trial_artifacts: failed
   reward_key: all_passed
   reward_weights: {}
-  agent_timeout_as_zero: true
   max_consecutive_unusable_groups: 32
   max_collection_stall_seconds: 1800.0
 
 gconfig:
-  # 4 tasks x 8 rollouts = 32 accepted rollouts per update (matches TVCache batch scale
+  # 4 accepted groups x 8 requested samples = 32 slots per update (matches TVCache batch scale
   # and boosts mixed-outcome hit rate under dynamic filtering on 1x H100).
   n_samples: 8
   min_new_tokens: 0

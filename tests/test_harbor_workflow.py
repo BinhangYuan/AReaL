@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only unit tests for AReaL's Harbor RL integration (no GPU or Docker required)."""
+"""CPU integration tests requiring AReaL. Only Harbor-specific tests need Harbor."""
 
 from __future__ import annotations
 
@@ -17,26 +17,24 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import yaml
 
 # Ensure AReaL repo root is importable when running via `python -m unittest`.
 _AREAL_ROOT = Path(__file__).resolve().parents[1]
 if str(_AREAL_ROOT) not in sys.path:
     sys.path.insert(0, str(_AREAL_ROOT))
 
+from areal.api.cli_args import load_expr_config  # noqa: E402
+
 try:
     import harbor.trial.trial as harbor_trial_mod
-
-    HAS_HARBOR = True
-except ImportError:
+except ModuleNotFoundError as exc:
+    # Only a missing top-level package is optional. Surface broken installations.
+    if exc.name != "harbor":
+        raise
     harbor_trial_mod = None  # type: ignore[assignment]
-    HAS_HARBOR = False
 
-try:
-    import areal.api.cli_args as _areal_cli_check  # noqa: F401
-
-    HAS_AREAL_CLI = True
-except Exception:
-    HAS_AREAL_CLI = False
+HAS_HARBOR = harbor_trial_mod is not None
 
 if HAS_HARBOR:
     from examples.harbor.camel_harbor_agent import (  # noqa: E402
@@ -84,6 +82,18 @@ from examples.harbor.workflow import (  # noqa: E402
     resolve_model_name,
     resolve_proxy_endpoint,
 )
+
+
+def _test_credential(case: unittest.TestCase, token: str) -> str:
+    """Mirror the workflow's scoped registration for standalone config tests."""
+    from examples.harbor.camel_harbor_agent import (
+        register_ephemeral_credential,
+        release_ephemeral_credential,
+    )
+
+    ref = register_ephemeral_credential(token)
+    case.addCleanup(release_ephemeral_credential, ref)
+    return ref
 
 
 def _write_minimal_task(
@@ -472,7 +482,7 @@ class TestProxyRoutingAndRewards(unittest.TestCase):
         self.assertEqual(url, "http://host.docker.internal:9001")
         self.assertEqual(host, "host.docker.internal")
 
-        # Tier 2 installed agent on local docker appends /v1 for OpenAI Responses
+        # OpenAI Responses appends /responses to the unversioned proxy root
         url, host = resolve_proxy_endpoint(
             base_url="http://localhost:9001",
             api_format="openai_responses",
@@ -481,7 +491,7 @@ class TestProxyRoutingAndRewards(unittest.TestCase):
             agent_name="codex",
             container_proxy_host="172.17.0.1",
         )
-        self.assertEqual(url, "http://172.17.0.1:9001/v1")
+        self.assertEqual(url, "http://172.17.0.1:9001")
         self.assertEqual(host, "172.17.0.1")
 
         # Tier 2 installed agent on remote sandbox without public proxy URL fails fast
@@ -508,6 +518,23 @@ class TestProxyRoutingAndRewards(unittest.TestCase):
         )
         self.assertEqual(url, "https://proxy.example.com")
         self.assertEqual(host, "proxy.example.com")
+
+    def test_codex_endpoint_matches_registered_worker_route(self) -> None:
+        from areal.experimental.openai.proxy.proxy_rollout_server import app
+
+        for suffix in ("", "/v1/"):
+            base, _ = resolve_proxy_endpoint(
+                base_url=f"http://localhost:9001{suffix}",
+                api_format=resolve_api_format("codex"),
+                environment_type="docker",
+                installed_agent=True,
+                agent_name="codex",
+                container_proxy_host="172.17.0.1",
+            )
+            path = httpx.URL(base + "/responses").path
+            self.assertIn(
+                path, {r.path for r in app.routes if "POST" in (r.methods or set())}
+            )
 
     def test_extract_reward_single_multi_and_errors(self) -> None:
         self.assertAlmostEqual(extract_reward({"reward": 1.0}), 1.0)
@@ -552,6 +579,7 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
                 "api_base": None,
                 "llm_kwargs": None,
                 "use_responses_api": None,
+                "credential_ref": None,
             }
 
         class FakeTerminusAgent:
@@ -560,28 +588,29 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
         class FakeEnum(str):
             pass
 
-        # Modern Harbor schema for host-side Terminus2 omits model_api_key_name
-        # and env[OPENAI_API_KEY], passing api_key via llm_kwargs instead.
+        # Terminus-2 uses a process-local reference on both connection schemas.
         conn, env, kwargs = _build_agent_connection_fields(
             agent_config_cls=ModernAgentConfig,
             agent_cls=FakeTerminusAgent,
             base_kwargs={"max_turns": 10},
             base_env={"EXTRA": "1"},
-            resolved_base_url="http://10.0.0.2:8888/v1",
+            resolved_base_url="http://10.0.0.2:8888",
             api_format="openai_responses",
             key_env_name="OPENAI_API_KEY",
             api_key="sk-sess-modern",
+            credential_ref="ref-modern",
             skip_model_parsing=True,
             installed_agent=False,
             model_api_format_cls=FakeEnum,
         )
-        self.assertEqual(conn["base_url"], "http://10.0.0.2:8888/v1")
+        self.assertEqual(conn["base_url"], "http://10.0.0.2:8888")
         self.assertNotIn("model_api_key_name", conn)
         self.assertEqual(conn["model_api_format"], "openai_responses")
         self.assertTrue(conn["skip_model_parsing"])
         self.assertNotIn("OPENAI_API_KEY", env)
         self.assertEqual(env["EXTRA"], "1")
-        self.assertEqual(kwargs["llm_kwargs"]["api_key"], "sk-sess-modern")
+        self.assertEqual(kwargs["credential_ref"], "ref-modern")
+        self.assertNotIn("sk-sess-modern", json.dumps(kwargs))
         self.assertNotIn("api_base", kwargs)
 
         # Tier 2 installed agent keeps model_api_key_name + env[OPENAI_API_KEY]
@@ -589,7 +618,7 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             agent_config_cls=ModernAgentConfig,
             agent_cls=FakeTerminusAgent,
             base_kwargs={},
-            base_env={},
+            base_env={"EXTRA": "ok"},
             resolved_base_url="http://172.17.0.1:8888/v1",
             api_format="openai_chat_completions",
             key_env_name="OPENAI_API_KEY",
@@ -601,27 +630,58 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(conn_inst["model_api_key_name"], "OPENAI_API_KEY")
         self.assertEqual(env_inst["OPENAI_API_KEY"], "sk-sess-installed")
 
-        # Legacy Harbor 0.24.x schema delivers URL/key via Terminus options
+        self.assertEqual(env_inst["EXTRA"], "ok")
+
+        # Legacy Harbor 0.24.x schema delivers URL/reference via Terminus options
         # without injecting OPENAI_API_KEY into container env.
         conn_l, env_l, kwargs_l = _build_agent_connection_fields(
             agent_config_cls=LegacyAgentConfig,
             agent_cls=FakeTerminusAgent,
             base_kwargs={"max_turns": 10},
             base_env={},
-            resolved_base_url="http://10.0.0.2:8888/v1",
+            resolved_base_url="http://10.0.0.2:8888",
             api_format="openai_responses",
             key_env_name="OPENAI_API_KEY",
             api_key="sk-sess-legacy",
+            credential_ref="ref-legacy",
             skip_model_parsing=False,
             installed_agent=False,
         )
         self.assertEqual(conn_l, {})
         self.assertNotIn("OPENAI_API_KEY", env_l)
-        self.assertEqual(kwargs_l["api_base"], "http://10.0.0.2:8888/v1")
-        self.assertEqual(kwargs_l["llm_kwargs"]["api_key"], "sk-sess-legacy")
+        self.assertEqual(kwargs_l["api_base"], "http://10.0.0.2:8888")
+        self.assertEqual(kwargs_l["credential_ref"], "ref-legacy")
+        self.assertNotIn("sk-sess-legacy", json.dumps(kwargs_l))
         self.assertTrue(kwargs_l["use_responses_api"])
 
-        # Legacy Anthropic protocol sets ANTHROPIC_BASE_URL + ANTHROPIC_API_KEY
+        with self.assertRaisesRegex(ValueError, "api_base"):
+            _build_agent_connection_fields(
+                agent_config_cls=LegacyAgentConfig,
+                agent_cls=FakeTerminusAgent,
+                base_kwargs={"api_base": "https://stale.invalid"},
+                base_env={},
+                resolved_base_url="http://10.0.0.2:8888/v1",
+                api_format="openai_chat_completions",
+                key_env_name="OPENAI_API_KEY",
+                api_key="sk-sess-legacy",
+                skip_model_parsing=False,
+                credential_ref="ref-legacy",
+            )
+
+        with self.assertRaisesRegex(ValueError, "credential_ref"):
+            _build_agent_connection_fields(
+                agent_config_cls=ModernAgentConfig,
+                agent_cls=None,
+                base_kwargs={},
+                base_env={},
+                resolved_base_url="http://10.0.0.2:8888/v1",
+                api_format="openai_chat_completions",
+                key_env_name="OPENAI_API_KEY",
+                api_key="sk-sess-host",
+                skip_model_parsing=False,
+            )
+
+        # Legacy installed Anthropic client needs both the URL and the key.
         conn_a, env_a, _ = _build_agent_connection_fields(
             agent_config_cls=LegacyAgentConfig,
             agent_cls=None,
@@ -631,6 +691,7 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             api_format="anthropic_messages",
             key_env_name="ANTHROPIC_API_KEY",
             api_key="sk-sess-anth",
+            installed_agent=True,
             skip_model_parsing=False,
         )
         self.assertEqual(conn_a, {})
@@ -667,12 +728,12 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
                 trials_dir=root / "trials",
                 base_url="http://10.0.0.2:8888",
                 api_key="sk-sess-t2",
+                credential_ref=_test_credential(self, "sk-sess-t2"),
                 session_id="sess-1",
             )
-            # Host-side Terminus2 keeps session key out of AgentConfig.env /
-            # model_api_key_name and passes it through llm_kwargs["api_key"].
             self.assertNotIn("OPENAI_API_KEY", tc_t2.agent.env)
-            self.assertEqual(tc_t2.agent.kwargs["llm_kwargs"]["api_key"], "sk-sess-t2")
+            self.assertIn("credential_ref", tc_t2.agent.kwargs)
+            self.assertNotIn("sk-sess-t2", tc_t2.model_dump_json())
             self.assertEqual(tc_t2.agent.extra_allowed_hosts, ["10.0.0.2"])
             self.assertFalse(tc_t2.agent.kwargs["enable_summarize"])
             self.assertAlmostEqual(tc_t2.agent.kwargs["temperature"], 0.8)
@@ -684,9 +745,6 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             else:
                 self.assertEqual(
                     tc_t2.agent.kwargs["api_base"], "http://10.0.0.2:8888/v1"
-                )
-                self.assertEqual(
-                    tc_t2.agent.kwargs["llm_kwargs"]["api_key"], "sk-sess-t2"
                 )
 
             # Actually instantiate real Harbor Terminus2 from the generated AgentConfig
@@ -749,10 +807,10 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tc_codex.agent.env["OPENAI_API_KEY"], "sk-sess-codex")
             self.assertEqual(tc_codex.agent.extra_allowed_hosts, ["172.17.0.1"])
             if has_modern_fields:
-                self.assertEqual(tc_codex.agent.base_url, "http://172.17.0.1:8888/v1")
+                self.assertEqual(tc_codex.agent.base_url, "http://172.17.0.1:8888")
             else:
                 self.assertEqual(
-                    tc_codex.agent.env["OPENAI_BASE_URL"], "http://172.17.0.1:8888/v1"
+                    tc_codex.agent.env["OPENAI_BASE_URL"], "http://172.17.0.1:8888"
                 )
 
             # Verify os.environ was never touched
@@ -775,6 +833,8 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
     async def test_concurrent_rollouts_isolation_semaphore_and_metadata(self) -> None:
+        from examples.harbor.camel_harbor_agent import resolve_ephemeral_credential
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             task_dir = _write_minimal_task(root, "concurrent-task")
@@ -791,6 +851,7 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             active = 0
             peak_active = 0
             seen_keys: list[str] = []
+            seen_refs: list[str] = []
 
             class FakeTrial:
                 def __init__(self, config):
@@ -804,7 +865,10 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
                     try:
                         await asyncio.sleep(0.02)
                         assert "OPENAI_API_KEY" not in self.config.agent.env
-                        key = self.config.agent.kwargs["llm_kwargs"]["api_key"]
+                        ref = self.config.agent.kwargs["credential_ref"]
+                        seen_refs.append(ref)
+                        key = resolve_ephemeral_credential(ref)
+                        assert key not in self.config.model_dump_json()
                         seen_keys.append(key)
                         idx = int(key.rsplit("-", 1)[-1])
                         return _make_fake_trial_result(
@@ -843,6 +907,9 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
 
             self.assertLessEqual(peak_active, 3)
             self.assertEqual(sorted(seen_keys), [f"sk-sess-{i}" for i in range(8)])
+            for ref in seen_refs:
+                with self.assertRaisesRegex(ValueError, "expired"):
+                    resolve_ephemeral_credential(ref)
             for i, (score, meta, metrics) in enumerate(results):
                 self.assertAlmostEqual(score, float(i) / 10.0)
                 self.assertEqual(meta["harbor_task_id"], f"task-{i}")
@@ -889,7 +956,7 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
                     "create",
                     side_effect=fake_create,
                 ):
-                    await wf.run(
+                    return await wf.run(
                         {"task_id": "fail-task", "task_path": str(task_dir)},
                         base_url="http://10.0.0.1:9000",
                         api_key="sk-sess-fail",
@@ -911,17 +978,16 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
                 "system_failure_reject",
             )
 
-            # Graded Harbor run: AgentTimeoutError with missing verifier grade
-            # rejects as HarborSystemError (timeout cannot hide a failed verifier).
-            with self.assertRaises(HarborSystemError):
-                await run_with_exc("AgentTimeoutError", verifier_started=True)
-
-            # Infra failure -> HarborSystemError -> system_failure_reject -> reject slot
-            with self.assertRaises(HarborSystemError) as sys_ctx:
-                await run_with_exc("EnvironmentStartTimeoutError")
-            disp = wf.classify_proxy_failure(sys_ctx.exception, interaction_count=2)
-            self.assertEqual(disp, "system_failure_reject")
-            self.assertTrue(wf.should_reject_failed_sample(sys_ctx.exception, disp))
+            # Both infrastructure errors and missing grades reject just this slot.
+            for kind, started in (
+                ("AgentTimeoutError", True),
+                ("EnvironmentStartTimeoutError", False),
+            ):
+                rejected = await run_with_exc(kind, verifier_started=started)
+                self.assertEqual(rejected.status, "env_error")
+                self.assertEqual(rejected.reason, kind)
+                self.assertIsNone(rejected.reward)
+                self.assertEqual(rejected.metrics[f"harbor/error/{kind}"], 1.0)
 
             # keep_trial_artifacts="failed" retained failed trial directories
             self.assertGreaterEqual(len(list(trials_base.iterdir())), 3)
@@ -964,20 +1030,16 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
                 with patch.object(
                     harbor_trial_mod.Trial, "create", side_effect=fake_create
                 ):
-                    raw_out = await wf.run(
+                    return await wf.run(
                         {"task_id": "partial-ok-task", "task_path": str(task_dir)},
                         base_url="http://10.0.0.1:9000",
                         api_key="sk-sess-preserve",
                     )
-                    return (
-                        float(raw_out.reward)
-                        if hasattr(raw_out, "reward")
-                        else float(raw_out)
-                    )
 
             # 1. AgentTimeoutError with valid verifier rewards preserves reward
             score = await run_case("AgentTimeoutError", {"reward": 0.75})
-            self.assertAlmostEqual(score, 0.75)
+            self.assertEqual(score.status, "ok")
+            self.assertAlmostEqual(score.reward, 0.75)
             meta = wf.get_episode_metadata()
             metrics = dict(_EPISODE_METRICS.get() or {})
             self.assertEqual(meta["harbor_exception_type"], "AgentTimeoutError")
@@ -987,7 +1049,8 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
 
             # 2. NonZeroAgentExitCodeError with valid verifier rewards preserves reward
             score_nz = await run_case("NonZeroAgentExitCodeError", {"reward": 1.0})
-            self.assertAlmostEqual(score_nz, 1.0)
+            self.assertEqual(score_nz.status, "ok")
+            self.assertAlmostEqual(score_nz.reward, 1.0)
             meta_nz = wf.get_episode_metadata()
             metrics_nz = dict(_EPISODE_METRICS.get() or {})
             self.assertEqual(
@@ -997,14 +1060,10 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(metrics_nz["harbor/reward_final"], 1.0)
 
             # 3. NonZeroAgentExitCodeError without verifier rewards -> system failure reject
-            with self.assertRaises(HarborSystemError) as nz_ctx:
-                await run_case("NonZeroAgentExitCodeError", None)
-            self.assertEqual(
-                nz_ctx.exception.exception_type, "NonZeroAgentExitCodeError"
-            )
-            disp = wf.classify_proxy_failure(nz_ctx.exception, interaction_count=2)
-            self.assertEqual(disp, "system_failure_reject")
-            self.assertTrue(wf.should_reject_failed_sample(nz_ctx.exception, disp))
+            rejected = await run_case("NonZeroAgentExitCodeError", None)
+            self.assertEqual(rejected.status, "env_error")
+            self.assertEqual(rejected.reason, "NonZeroAgentExitCodeError")
+            self.assertIsNone(rejected.reward)
 
     @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
     async def test_cancellation_stops_trial_environment_and_cleans_up(self) -> None:
@@ -1113,13 +1172,13 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
                 "create",
                 side_effect=fake_create,
             ):
-                with self.assertRaises(HarborSystemError) as ctx:
-                    await wf.run(
-                        {"task_id": "timeout-task", "task_path": str(task_dir)},
-                        base_url="http://10.0.0.1:9000",
-                        api_key="sk-sess-timeout",
-                    )
-                self.assertEqual(ctx.exception.exception_type, "TrialWallClockTimeout")
+                rejected = await wf.run(
+                    {"task_id": "timeout-task", "task_path": str(task_dir)},
+                    base_url="http://10.0.0.1:9000",
+                    api_key="sk-sess-timeout",
+                )
+                self.assertEqual(rejected.status, "env_error")
+                self.assertEqual(rejected.reason, "TrialWallClockTimeout")
 
             self.assertTrue(stopped)
 
@@ -1134,7 +1193,7 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
 
             wf = HarborAgentWorkflow(
                 harbor_config=HarborConfig(
-                    agent_import_path="harbor.agents.nop:NopAgent",
+                    agent_name="terminus-2",
                     environment_type="docker",
                     reward_weights={"correctness": 0.6, "performance": 0.4},
                     keep_trial_artifacts="all",
@@ -1186,7 +1245,7 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             # keep_trial_artifacts="all" keeps successful trial directories
             self.assertEqual(len(list(trials_base.iterdir())), 1)
 
-            # With agent_timeout_as_zero=False, AgentTimeoutError maps to HarborSystemError
+            # The timeout setting cannot override a missing grade.
             class TimeoutTrial:
                 def __init__(self, config):
                     self.config = config
@@ -1200,19 +1259,15 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             with patch.object(
                 harbor_trial_mod.Trial, "create", side_effect=fake_create_timeout
             ):
-                with self.assertRaises(HarborSystemError):
-                    await wf.run(
-                        {"task_id": "mr-timeout", "task_path": str(task_dir)},
-                        base_url="http://10.0.0.1:9000",
-                        api_key="sk-sess-to",
-                    )
+                rejected = await wf.run(
+                    {"task_id": "mr-timeout", "task_path": str(task_dir)},
+                    base_url="http://10.0.0.1:9000",
+                    api_key="sk-sess-to",
+                )
+                self.assertEqual(rejected.status, "env_error")
+                self.assertEqual(rejected.reason, "AgentTimeoutError")
 
     def test_example_yaml_configs_validate_against_harbor_config(self) -> None:
-        try:
-            import yaml
-        except ImportError:
-            self.skipTest("pyyaml not installed")
-
         configs_dir = _AREAL_ROOT / "examples" / "harbor" / "configs"
         yaml_files = sorted(configs_dir.glob("*.yaml"))
         self.assertEqual(
@@ -1543,6 +1598,7 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
                 trials_dir=root / "trials",
                 base_url="http://10.0.0.5:9001",
                 api_key="sk-sess-tb1",
+                credential_ref=_test_credential(self, "sk-sess-tb1"),
             )
             self.assertEqual(
                 tc.agent.import_path,
@@ -1655,11 +1711,6 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             self.assertIn("TURN_FLOOR_COLLAPSE", codes)
 
     def test_validated_1gpu_yaml_configs(self) -> None:
-        try:
-            import yaml
-        except ImportError:
-            self.skipTest("pyyaml not installed")
-
         configs_dir = (
             Path(__file__).resolve().parents[1] / "examples" / "harbor" / "configs"
         )
@@ -1695,11 +1746,6 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cfg["harbor"]["keep_trial_artifacts"], "failed", filename)
 
     def test_all_example_yaml_configs_capacity_and_portability_invariants(self) -> None:
-        try:
-            import yaml
-        except ImportError:
-            self.skipTest("pyyaml not installed")
-
         configs_dir = (
             Path(__file__).resolve().parents[1] / "examples" / "harbor" / "configs"
         )
@@ -1743,6 +1789,82 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
                 f"{ypath.name}: rollout.max_concurrent_rollouts ({max_conc_rollouts}) "
                 f"> harbor.max_concurrent_trials ({max_conc_trials})",
             )
+
+    @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
+    def test_terminus_alias_uses_safe_adapter_and_respects_custom_import(self):
+        from examples.harbor.workflow import validate_harbor_runtime_config
+
+        default = "examples.harbor.terminus_agent:ProxyTerminus2"
+        custom = "examples.harbor.camel_harbor_agent:CamelHarborAgent"
+        secret = "dummy-session-token"
+        ref = _test_credential(self, secret)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task = _write_minimal_task(root, "alias")
+            for name, path in (
+                ("Terminus-2", None),
+                (" terminus-2 ", None),
+                (" TERMINUS-2 ", custom),
+            ):
+                with self.subTest(name=name, path=path):
+                    config = HarborConfig(agent_name=name, agent_import_path=path)
+                    validate_harbor_runtime_config(config)
+                    trial = HarborAgentWorkflow(config).build_trial_config(
+                        task_path=task,
+                        task_id="alias",
+                        trials_dir=root / "trials",
+                        base_url="http://localhost:8888",
+                        api_key=secret,
+                        credential_ref=ref,
+                    )
+                    self.assertEqual(trial.agent.import_path, path or default)
+                    self.assertEqual(trial.agent.kwargs["credential_ref"], ref)
+                    self.assertNotIn(secret, trial.model_dump_json())
+
+    @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
+    def test_proxy_env_is_reserved_before_host_and_installed_injection(self):
+        from examples.harbor.workflow import validate_harbor_runtime_config
+
+        reserved = (
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_API_BASE",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_BASE",
+            "CODEX_API_KEY",
+            "MSWEA_API_KEY",
+        )
+        secret = "dummy-session-token"
+        ref = _test_credential(self, secret)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            options = dict(
+                task_path=_write_minimal_task(root, "env"),
+                task_id="env",
+                trials_dir=root / "trials",
+                base_url="http://localhost:8888",
+                api_key=secret,
+                credential_ref=ref,
+            )
+            for name in ("terminus-2", "mini-swe-agent"):
+                for key in reserved:
+                    with self.subTest(name=name, key=key):
+                        config = HarborConfig(
+                            agent_name=name,
+                            agent_env={key: "private-value"},
+                            container_proxy_host="host.docker.internal",
+                        )
+                        with self.assertRaisesRegex(ValueError, key) as startup:
+                            validate_harbor_runtime_config(config)
+                        with self.assertRaisesRegex(ValueError, key) as direct:
+                            HarborAgentWorkflow(config).build_trial_config(**options)
+                        for rejection in (startup, direct):
+                            self.assertNotIn("private-value", str(rejection.exception))
+                config = HarborConfig(agent_name=name, agent_env={"OPENAI_API_KEY": ""})
+                with self.assertRaisesRegex(ValueError, "OPENAI_API_KEY"):
+                    validate_harbor_runtime_config(config)
 
     @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
     def test_validate_harbor_runtime_config_and_unique_trial_names(self) -> None:
@@ -1803,6 +1925,7 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
                 trials_dir=root / "t1",
                 base_url="http://10.0.0.5:9001",
                 api_key="sk-1",
+                credential_ref=_test_credential(self, "sk-1"),
                 session_id="shared-prefix-1234567890-a",
             )
             tc2 = wf.build_trial_config(
@@ -1811,6 +1934,7 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
                 trials_dir=root / "t2",
                 base_url="http://10.0.0.5:9001",
                 api_key="sk-2",
+                credential_ref=_test_credential(self, "sk-2"),
                 session_id="shared-prefix-1234567890-b",
             )
             self.assertNotEqual(tc1.trial_name, tc2.trial_name)
@@ -1841,6 +1965,7 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
                 trials_dir=root / "trials",
                 base_url="http://10.0.0.5:9001",
                 api_key="sk-sess-camel-factory",
+                credential_ref=_test_credential(self, "sk-sess-camel-factory"),
                 session_id="sess-long",
                 parser_name="swebench",
             )
@@ -1895,15 +2020,13 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
                 trials_dir=root / "trials-default",
                 base_url="http://10.0.0.5:9001",
                 api_key="sk-sess-default",
+                credential_ref=_test_credential(self, "sk-sess-default"),
                 parser_name="pytest",
             )
             self.assertEqual(getattr(tc_default.verifier, "kwargs", {}), {})
 
-    @unittest.skipUnless(HAS_AREAL_CLI, "areal/omegaconf not installed")
     def test_example_yaml_configs_load_with_harbor_ppo_config(self) -> None:
         from examples.harbor.ppo_config import HarborPPOConfig
-
-        from areal.api.cli_args import load_expr_config
 
         configs_dir = _AREAL_ROOT / "examples" / "harbor" / "configs"
         yaml_files = sorted(configs_dir.glob("*.yaml"))
@@ -2135,10 +2258,6 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             filter_mixed_reward_group({"rewards": [float("nan"), 1.0]})
 
-        try:
-            import yaml
-        except ImportError:
-            return
         cfg_path = (
             Path(__file__).resolve().parents[1]
             / "examples"
@@ -2264,6 +2383,7 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
                     json.dumps(
                         {
                             "task_id": 0,
+                            "sample_idx": slot,
                             "reward": s,
                             "prompt_len": 100,
                             "seqlen": 200,
@@ -2275,7 +2395,7 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
                             },
                         }
                     )
-                    for s in scores
+                    for slot, s in enumerate(scores)
                 ]
                 (vdir / "0.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
@@ -2311,74 +2431,177 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
     """Regression suite for all v4 remediation plan contracts (A1, A2, A3, C1–C3)."""
 
     @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
-    async def test_a1_typed_episode_outcome_and_proxy_system_error_rejection(
-        self,
-    ) -> None:
-        from dataclasses import dataclass
+    async def test_proxy_close_error_isolates_harbor_failure_to_one_slot(self) -> None:
+        from examples.harbor.camel_harbor_agent import (
+            HarborSandboxTransportError,
+            resolve_ephemeral_credential,
+        )
 
-        from examples.harbor.workflow import _make_ok_outcome
+        from areal.experimental.openai.proxy import workflow as proxy
+        from areal.infra.rollout_group import run_rollout_group
+        from areal.infra.workflow_executor import WorkflowContractError
 
-        # Verify _make_ok_outcome returns typed EpisodeOutcome when env_api is importable
-        @dataclass
-        class DummyEpisodeOutcome:
-            status: str = "ok"
-            reward: float | None = None
+        disposition = "harbor/disposition/system_failure_reject"
+        events = []
 
-        fake_env_api = SimpleNamespace(EpisodeOutcome=DummyEpisodeOutcome)
-        with patch.dict(sys.modules, {"areal.api.env_api": fake_env_api}):
-            ok_one = _make_ok_outcome(1.0)
-            ok_zero = _make_ok_outcome(0.0)
-        self.assertIsInstance(ok_one, DummyEpisodeOutcome)
-        self.assertEqual(ok_one.status, "ok")
-        self.assertAlmostEqual(ok_one.reward, 1.0)
-        self.assertEqual(ok_zero.status, "ok")
-        self.assertAlmostEqual(ok_zero.reward, 0.0)
+        def tracker(scope):
+            return SimpleNamespace(
+                scalar=lambda **metrics: events.append((scope, metrics))
+            )
 
-        # Mirror OpenAIProxyWorkflow's proxy-close rejection gate (proxy/workflow.py:733):
-        # typed EpisodeOutcome(status="ok") rejects when proxy_client.system_error=True,
-        # while a clean measured zero (system_error=False) survives.
-        def _proxy_rejects(outcome: Any, *, system_error: bool) -> bool:
-            is_typed = isinstance(outcome, DummyEpisodeOutcome)
-            env_err = is_typed and outcome.status == "env_error"
-            return env_err or (system_error and is_typed)
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = _write_minimal_task(Path(tmp), "proxy-test")
+            data = {"task_id": "proxy-test", "task_path": str(task_dir)}
+            agent = HarborAgentWorkflow(trials_root=str(Path(tmp) / "trials"))
+            wf = proxy.OpenAIProxyWorkflow(
+                mode="inline", agent=agent, proxy_addr="http://127.0.0.1:9000"
+            )
+            stop = AsyncMock()
+            trial = SimpleNamespace(run=AsyncMock(), _stop_agent_environment=stop)
+            with (
+                patch.object(proxy, "OpenAIProxyClient") as mock_proxy,
+                patch.object(proxy.workflow_context, "get_aiohttp_session"),
+                patch.object(proxy.workflow_context, "get_httpx_client"),
+                patch.object(wf, "_grant_capacity"),
+                patch.object(proxy.stats_tracker, "get", side_effect=tracker),
+                patch.object(
+                    harbor_trial_mod.Trial, "create", return_value=trial
+                ) as create,
+            ):
+                client = mock_proxy.return_value
+                client.session_api_key = "unit-test-key"
+                client.session_id = "unit-test-session"
+                client.context_overflow = client.invalid_tool_json = False
+                client.model_execution_timeout = False
+                client.interaction_count = 1
+                client.set_last_reward = AsyncMock()
+                client.export_interactions = AsyncMock(return_value={})
 
-        self.assertTrue(_proxy_rejects(ok_one, system_error=True))
-        self.assertFalse(_proxy_rejects(ok_zero, system_error=False))
-
-        # When full AReaL runtime is available (e.g. areal-runtime:dev-sglang),
-        # verify HarborAgentWorkflow.run() returns a genuine areal.api.env_api.EpisodeOutcome.
-        if HAS_AREAL_CLI:
-            from areal.api.env_api import EpisodeOutcome as RealEpisodeOutcome
-
-            with tempfile.TemporaryDirectory() as tmp:
-                task_dir = _write_minimal_task(Path(tmp), "outcome-task")
-                wf = HarborAgentWorkflow(
-                    harbor_config=HarborConfig(
-                        agent_name="terminus-2",
-                        environment_type="docker",
-                        keep_trial_artifacts="none",
-                    ),
-                    trials_root=str(Path(tmp) / "trials"),
-                )
-
-                class OkTrial:
-                    async def run(self):
-                        return _make_fake_trial_result(rewards={"reward": 0.0})
-
-                async def fake_create(cfg):
-                    return OkTrial()
-
-                with patch.object(
-                    harbor_trial_mod.Trial, "create", side_effect=fake_create
-                ):
-                    res = await wf.run(
-                        {"task_id": "outcome-task", "task_path": str(task_dir)},
-                        base_url="http://10.0.0.1:9000",
-                        api_key="sk-sess-real-outcome",
+                async def check_group(stage, fault, close_error):
+                    events.clear()
+                    client.system_error = False
+                    stop.reset_mock()
+                    create.side_effect = fault if stage == "create" else None
+                    trial.run.side_effect = fault if stage == "run" else None
+                    trial.run.return_value = _make_fake_trial_result(
+                        exception_type="ApiInternalServerError"
                     )
-                self.assertIsInstance(res, RealEpisodeOutcome)
-                self.assertEqual(res.status, "ok")
-                self.assertAlmostEqual(res.reward, 0.0)
+
+                    async def close(*_args):
+                        client.system_error = close_error
+
+                    client.__aexit__.side_effect = close
+                    completed = []
+                    release = asyncio.Event()
+
+                    async def member(idx):
+                        if idx == 0:
+                            proxy.workflow_context.set(
+                                proxy.workflow_context.WorkflowContext(
+                                    is_eval=close_error
+                                )
+                            )
+                            result = await wf.arun_episode(None, data)
+                            self.assertIsNone(result)
+                            release.set()
+                            return False
+                        await release.wait()
+                        completed.append(idx)
+                        return True
+
+                    pruned = await run_rollout_group(member, size=3, minimum=2)
+                    self.assertFalse(pruned)
+                    self.assertCountEqual(completed, [1, 2])
+                    client.set_last_reward.assert_not_awaited()
+                    client.export_interactions.assert_not_awaited()
+                    self.assertEqual(stop.await_count, int(stage == "run"))
+                    ref = create.await_args.args[0].agent.kwargs["credential_ref"]
+                    with self.assertRaisesRegex(ValueError, "Missing or expired"):
+                        resolve_ephemeral_credential(ref)
+
+                    emitted = [(s, m) for s, m in events if disposition in m]
+                    self.assertEqual(len(emitted), 1)
+                    scope, metrics = emitted[0]
+                    self.assertEqual(
+                        scope, "eval-rollout" if close_error else "rollout"
+                    )
+                    reason = type(fault).__name__ if fault else "ApiInternalServerError"
+                    self.assertEqual(metrics[disposition], 1.0)
+                    self.assertEqual(metrics[f"harbor/error/{reason}"], 1.0)
+                    self.assertIn("harbor/semaphore_wait_sec", metrics)
+
+                for close_error in (False, True):
+                    for stage, fault in (
+                        ("create", ConnectionResetError()),
+                        ("run", httpx.ReadError("backend closed")),
+                        ("run", HarborSandboxTransportError()),
+                        ("run", TimeoutError("backend timed out early")),
+                        ("grade", None),
+                    ):
+                        with self.subTest(
+                            stage=stage, fault=fault, close_error=close_error
+                        ):
+                            await check_group(stage, fault, close_error)
+
+                # A successful grade has no failure disposition, even if
+                # a separate proxy close error ultimately vetoes export.
+                async def failed_close(*_args):
+                    client.system_error = True
+
+                events.clear()
+                client.system_error = False
+                client.__aexit__.side_effect = failed_close
+                create.side_effect = trial.run.side_effect = None
+                trial.run.return_value = _make_fake_trial_result(rewards={"reward": 1})
+                self.assertIsNone(await wf.arun_episode(None, data))
+                client.set_last_reward.assert_awaited_once_with(1.0)
+                client.export_interactions.assert_not_awaited()
+                client.system_error = False
+                client.__aexit__.side_effect = None
+                await wf.arun_episode(None, data)
+                client.export_interactions.assert_awaited_once()
+                self.assertFalse(any(disposition in m for _, m in events))
+
+                # Even a previous overflow must not mask an unrelated fatal error.
+                for error in (
+                    WorkflowContractError("contract violation"),
+                    ValueError("bad config"),
+                    FileNotFoundError("missing task"),
+                    RuntimeError("unexpected failure"),
+                    httpx.UnsupportedProtocol("invalid URL"),
+                ):
+                    with self.subTest(error=error):
+                        client.context_overflow = isinstance(error, RuntimeError)
+                        trial.run.side_effect = error
+                        with self.assertRaises(type(error)) as caught:
+                            await wf.arun_episode(None, data)
+                        self.assertIs(caught.exception, error)
+
+    @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
+    async def test_camel_backend_timeout_is_distinct_from_command_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = CamelHarborAgent(
+                logs_dir=Path(tmp),
+                model_name="openai/default",
+                command_timeout_sec=0.05,
+            )
+            for tool in ("shell_exec", "shell_write_to_process"):
+                with self.subTest(tool=tool):
+                    args = {"id": "test", "command": "echo ok"}
+                    env = SimpleNamespace(
+                        exec=AsyncMock(
+                            side_effect=TimeoutError("backend RPC timed out")
+                        )
+                    )
+                    with self.assertRaisesRegex(TimeoutError, "backend RPC timed out"):
+                        await agent._execute_tool(env, tool, args)
+
+                    async def slow(**kwargs):
+                        await asyncio.Event().wait()
+
+                    env.exec = slow
+                    result = await agent._execute_tool(env, tool, args)
+                    self.assertIn("Command timed out after", result)
 
     @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
     async def test_a1_camel_sandbox_transport_error_vs_malformed_tool_args(
@@ -2548,14 +2771,14 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
                 rewards={"reward": 1.0}, exception_type="ApiRateLimitError"
             )
             r_invalid.reward_valid = False
-            with self.assertRaises(HarborSystemError) as ctx1:
-                await _run_result(r_invalid)
-            self.assertTrue(
-                wf.should_reject_failed_sample(
-                    ctx1.exception,
-                    wf.classify_proxy_failure(ctx1.exception, interaction_count=5),
-                )
-            )
+
+            async def assert_rejected(result, reason):
+                outcome = await _run_result(result)
+                self.assertEqual(outcome.status, "env_error")
+                self.assertEqual(outcome.reason, reason)
+                self.assertIsNone(outcome.reward)
+
+            await assert_rejected(r_invalid, "ApiRateLimitError")
 
             # 2. Lost sandbox connection (HarborSandboxTransportError / OSError) EVEN WITH
             # reward_valid=True and populated reward=1.0 -> rejected!
@@ -2564,8 +2787,7 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
                     rewards={"reward": 1.0}, exception_type=exc_name
                 )
                 r_transport.reward_valid = True
-                with self.assertRaises(HarborSystemError):
-                    await _run_result(r_transport)
+                await assert_rejected(r_transport, exc_name)
 
             # 3. Step-local agent_result.metadata infra error code with reward_valid=True -> rejected!
             r_step_meta = _make_fake_trial_result(rewards={"reward": 1.0})
@@ -2579,8 +2801,7 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
                     ),
                 )
             ]
-            with self.assertRaises(HarborSystemError):
-                await _run_result(r_step_meta)
+            await assert_rejected(r_step_meta, "sandbox_transport_error")
 
             # 4. Early model error + later step-level NetworkConnectionError -> rejected!
             r_early_model_late_net = _make_fake_trial_result(
@@ -2597,23 +2818,19 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
                     agent_result=None,
                 )
             ]
-            with self.assertRaises(HarborSystemError) as ctx_net:
-                await _run_result(r_early_model_late_net)
-            self.assertEqual(ctx_net.exception.exception_type, "NetworkConnectionError")
+            await assert_rejected(r_early_model_late_net, "NetworkConnectionError")
 
             # 5. AgentTimeoutError followed by missing reward file (empty verifier_result)
-            # -> rejected as HarborSystemError (never turned into 0.0 model penalty)!
+            # -> rejected as an environmental error, without a model penalty.
             r_to_missing = _make_fake_trial_result(exception_type="AgentTimeoutError")
             r_to_missing.reward_valid = False
-            with self.assertRaises(HarborSystemError):
-                await _run_result(r_to_missing)
+            await assert_rejected(r_to_missing, "AgentTimeoutError")
 
             # Harbor 0.24 path (reward_valid absent) with AgentTimeoutError & no rewards -> rejected!
             r_to_missing_24 = _make_fake_trial_result(
                 exception_type="AgentTimeoutError"
             )
-            with self.assertRaises(HarborSystemError):
-                await _run_result(r_to_missing_24)
+            await assert_rejected(r_to_missing_24, "AgentTimeoutError")
 
             # 6. Valid graded AgentTimeoutError (0.0 and 1.0) and clean measured 0.0 survive!
             for expected_val in (0.0, 1.0):
@@ -2623,18 +2840,61 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
                 )
                 r_to_ok.reward_valid = True
                 out = await _run_result(r_to_ok)
-                val = float(out.reward) if hasattr(out, "reward") else float(out)
-                self.assertAlmostEqual(val, expected_val)
+                self.assertEqual(out.status, "ok")
+                self.assertAlmostEqual(out.reward, expected_val)
 
             r_clean_zero = _make_fake_trial_result(rewards={"reward": 0.0})
             r_clean_zero.reward_valid = True
             out_zero = await _run_result(r_clean_zero)
-            val_zero = (
-                float(out_zero.reward)
-                if hasattr(out_zero, "reward")
-                else float(out_zero)
-            )
-            self.assertAlmostEqual(val_zero, 0.0)
+            self.assertEqual(out_zero.status, "ok")
+            self.assertAlmostEqual(out_zero.reward, 0.0)
+
+    @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
+    async def test_multistep_mean_requires_all_attempted_grades(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task_dir = _write_minimal_task(root, "step-test")
+            wf = HarborAgentWorkflow(trials_root=str(root / "trials"))
+            result = _make_fake_trial_result()
+            first = _make_fake_trial_result(rewards={"reward": 1.0})
+            last = _make_fake_trial_result(exception_type="AgentTimeoutError")
+            result.step_results = [first, last]
+            result.reward_valid = True
+
+            async def evaluate():
+                # Use Harbor's mean. A step without a result is excluded.
+                result.verifier_result = harbor_trial_mod.Trial._aggregate_step_rewards(
+                    SimpleNamespace(result=result)
+                )
+                trial = SimpleNamespace(run=AsyncMock(return_value=result))
+                with patch.object(harbor_trial_mod.Trial, "create", return_value=trial):
+                    return await wf.run(
+                        {"task_path": str(task_dir)},
+                        base_url="http://127.0.0.1:9000",
+                        api_key="unit-test-key",
+                    )
+
+            for grade in (None, SimpleNamespace(rewards={})):
+                last.verifier_result = grade
+                out = await evaluate()
+                if grade is None:
+                    self.assertEqual(result.verifier_result.rewards["reward"], 1.0)
+                self.assertEqual(out.status, "env_error")
+                self.assertEqual(out.reason, "MissingStepVerifierReward")
+                self.assertIsNone(out.reward)
+
+            for value in (0.0, 1.0):
+                last.verifier_result = SimpleNamespace(rewards={"reward": value})
+                out = await evaluate()
+                self.assertEqual(out.status, "ok")
+                self.assertEqual(out.reward, (1.0 + value) / 2)
+
+            last.verifier_result = SimpleNamespace(rewards={"reward": float("nan")})
+            self.assertEqual((await evaluate()).reason, "InvalidStepVerifierReward")
+
+            # A skipped verifier has no timing or grade.
+            last.verifier = last.verifier_result = last.exception_info = None
+            self.assertEqual((await evaluate()).reward, 1.0)
 
     @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
     async def test_a2_tb1_verifier_raw_binary_json_booleans_and_preclean(self) -> None:
@@ -2644,12 +2904,10 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
             RewardFileEmptyError,
             RewardFileNotFoundError,
             Verifier,
+            VerifierOutputParseError,
         )
 
-        from examples.harbor.tb1_pass_ratio_verifier import (
-            preclean_verifier_dir,
-            validate_raw_tb1_reward_files,
-        )
+        from examples.harbor.tb1_pass_ratio_verifier import preclean_verifier_dir
 
         with tempfile.TemporaryDirectory() as tmp:
             trial_paths = TrialPaths(trial_dir=Path(tmp))
@@ -2660,54 +2918,62 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
             stdout_path = trial_paths.test_stdout_path
             ctrf_path = vdir / "ctrf.json"
 
-            # 1. Raw JSON booleans MUST be rejected BEFORE Pydantic coercion!
-            for raw_bool in (True, False):
-                reward_json.write_text(json.dumps({"reward": raw_bool}))
-                # Confirm Harbor's own Verifier._parse_reward_json / VerifierResult
-                # would otherwise coerce bool into numeric 1/0, whereas our validator rejects it.
+            verifier = TB1PassRatioVerifier(
+                task=SimpleNamespace(),  # type: ignore[arg-type]
+                trial_paths=trial_paths,
+                environment=SimpleNamespace(),  # type: ignore[arg-type]
+            )
+            # The Harbor parser hook receives the original boolean before
+            # VerifierResult can coerce it to a numeric grade.
+            for invalid in (
+                {"reward": True},
+                {"reward": False},
+                {"score": 1},
+                {"reward": 0.5},
+                {"reward": 2},
+            ):
+                reward_json.write_text(json.dumps(invalid))
                 with self.assertRaises(ValueError):
-                    validate_raw_tb1_reward_files(reward_json, reward_txt)
+                    verifier._parse_reward_json()
 
-                verifier = TB1PassRatioVerifier(
-                    task=SimpleNamespace(),  # type: ignore[arg-type]
-                    trial_paths=trial_paths,
-                    environment=SimpleNamespace(),  # type: ignore[arg-type]
-                )
+            # Numeric strings use Harbor's text parser followed by the binary check.
+            for bad_txt in ("0.5\n", "true\n", "2\n", "   \n", ""):
 
-                async def _super_writes_bool(self_arg, _b=raw_bool):
-                    reward_json.write_text(json.dumps({"reward": _b}))
-                    # Real Harbor VerifierResult coerces bool -> int/float!
-                    return VerifierResult(rewards={"reward": _b})
+                async def read_bad_text(self_arg, text=bad_txt):
+                    reward_txt.write_text(text)
+                    return VerifierResult(rewards=self_arg._parse_reward_text())
 
-                with patch.object(Verifier, "verify", _super_writes_bool):
-                    with self.assertRaises(ValueError):
+                with patch.object(Verifier, "verify", read_bad_text):
+                    with self.assertRaises(
+                        (ValueError, VerifierOutputParseError, RewardFileEmptyError)
+                    ):
                         await verifier.verify()
 
-            # 2. JSON missing 'reward', non-binary 0.5, and text 'true' rejected
-            for bad_json in ({"score": 1}, {"reward": 0.5}, {"reward": 2}):
-                reward_json.write_text(json.dumps(bad_json))
-                with self.assertRaises(ValueError):
-                    validate_raw_tb1_reward_files(reward_json, reward_txt)
-            reward_json.unlink()
+            # Simulate a shared directory changing after the parent has parsed
+            # its reward. The diagnostics and grade must use that same snapshot.
+            for source in ("json", "text"):
 
-            for bad_txt in ("0.5\n", "true\n", "2\n"):
-                reward_txt.write_text(bad_txt)
-                with self.assertRaises(ValueError):
-                    validate_raw_tb1_reward_files(reward_json, reward_txt)
-            reward_txt.write_text("   \n")
-            with self.assertRaises(RewardFileEmptyError):
-                validate_raw_tb1_reward_files(reward_json, reward_txt)
+                async def mutate_after_parse(self_arg, fmt=source):
+                    if fmt == "json":
+                        reward_json.write_text('{"reward": 0}')
+                        parsed = self_arg._parse_reward_json()
+                        reward_json.write_text('{"reward": 1}')
+                    else:
+                        reward_txt.write_text("0")
+                        parsed = self_arg._parse_reward_text()
+                        reward_txt.write_text("1")
+                    return VerifierResult(rewards=parsed)
+
+                with patch.object(Verifier, "verify", mutate_after_parse):
+                    result = await verifier.verify()
+                self.assertEqual(result.rewards["all_passed"], 0.0)
+                self.assertEqual(result.rewards["binary_reward"], 0.0)
 
             # 3. Stale/agent-planted reward.json & ctrf.json (Harbor 0.24 hijack)
             # are wiped BEFORE super().verify(), and conflicting stdout cannot flip 0 -> 1.
             reward_json.write_text(json.dumps({"reward": 1}))
             ctrf_path.write_text(
                 json.dumps({"results": {"summary": {"tests": 3, "passed": 3}}})
-            )
-            verifier = TB1PassRatioVerifier(
-                task=SimpleNamespace(),  # type: ignore[arg-type]
-                trial_paths=trial_paths,
-                environment=SimpleNamespace(),  # type: ignore[arg-type]
             )
 
             async def _super_after_clean(self_arg):
@@ -3368,6 +3634,93 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
                 resolve_ephemeral_credential(captured_refs[1])
 
     @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
+    async def test_terminus_trajectories_are_safe_before_upload(self) -> None:
+        from harbor.agents.factory import AgentFactory
+        from harbor.models.agent.context import AgentContext
+        from harbor.models.trajectories import Step
+        from harbor.trial.trial import Trial
+
+        from examples.harbor.camel_harbor_agent import release_ephemeral_credential
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = "sk-sess-no-disk"
+            ref = _test_credential(self, secret)
+            wf = HarborAgentWorkflow(gen_args={"max_completion_tokens": 256})
+            tc = wf.build_trial_config(
+                task_path=_write_minimal_task(root, "t2"),
+                task_id="t2",
+                trials_dir=root / "trials",
+                base_url="http://127.0.0.1:9001",
+                api_key=secret,
+                credential_ref=ref,
+            )
+            if hasattr(AgentFactory, "run_preflight"):
+                AgentFactory.run_preflight(tc.agent)
+            self.assertNotIn(secret, tc.model_dump_json())
+            logs = root / "agent"
+            logs.mkdir()
+            agent = AgentFactory.create_agent_from_config(tc.agent, logs_dir=logs)
+            self.assertEqual(agent._llm._llm_kwargs["api_key"], secret)
+            self.assertNotIn(secret, agent.options.model_dump_json())
+
+            agent._context = AgentContext(n_input_tokens=1, n_output_tokens=2)
+            agent._trajectory_steps = [Step(step_id=1, source="user", message="Test")]
+            agent._dump_trajectory()
+            trajectory = (logs / "trajectory.json").read_text()
+            self.assertNotIn(secret, trajectory)
+            self.assertEqual(
+                json.loads(trajectory)["agent"]["extra"]["llm_kwargs"]["max_tokens"],
+                256,
+            )
+
+            # Exercise both the shared-mount and non-mounted Harbor upload paths
+            # while the key is still live and before the workflow cleans anything.
+            for mounted in (True, False):
+                upload = AsyncMock()
+                trial = SimpleNamespace(
+                    agent_environment=SimpleNamespace(
+                        capabilities=SimpleNamespace(mounted=mounted),
+                        is_path_mounted=lambda *args, mounted=mounted: mounted,
+                        upload_dir=upload,
+                    ),
+                    paths=SimpleNamespace(agent_dir=logs),
+                    agent_env_paths=SimpleNamespace(agent_dir=Path("/logs/agent")),
+                    user_agent=None,
+                )
+                trial._upload_role_logs = Trial._upload_role_logs.__get__(trial)
+                await Trial._upload_agent_logs(trial)
+                if mounted:
+                    upload.assert_not_awaited()
+                else:
+                    upload.assert_awaited_once_with(
+                        source_dir=logs, target_dir="/logs/agent"
+                    )
+                for path in logs.rglob("*"):
+                    if path.is_file():
+                        self.assertNotIn(secret.encode(), path.read_bytes())
+
+            release_ephemeral_credential(ref)
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "ambient"}):
+                with self.assertRaisesRegex(ValueError, "expired"):
+                    AgentFactory.create_agent_from_config(tc.agent, logs_dir=logs)
+
+    def test_partial_cleanup_scrubs_remaining_files(self) -> None:
+        wf = HarborAgentWorkflow(harbor_config={"keep_trial_artifacts": "none"})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "trial.log"
+            log.write_text("sk-sess-remnant")
+            with patch(
+                "examples.harbor.workflow.shutil.rmtree", side_effect=PermissionError
+            ):
+                failed = wf._maybe_cleanup_trial_dir(
+                    root, failed=False, secrets_to_scrub={"sk-sess-remnant"}
+                )
+            self.assertEqual(failed, [])
+            self.assertEqual(log.read_text(), "[REDACTED]")
+
+    @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
     async def test_c3_terminus2_ambient_isolation_agent_env_rejection_and_scrubbing(
         self,
     ) -> None:
@@ -3419,6 +3772,7 @@ class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
                         trials_dir=root / f"t2_{ambient}",
                         base_url="http://10.0.0.2:8888",
                         api_key="sk-sess-t2-real",
+                        credential_ref=_test_credential(self, "sk-sess-t2-real"),
                     )
                     self.assertNotIn("OPENAI_API_KEY", tc.agent.env)
                     logs_dir = root / f"t2_logs_{ambient}"

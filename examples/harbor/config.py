@@ -117,7 +117,8 @@ class HarborConfig:
         metadata={
             "help": (
                 "Optional explicit import path ('module.path:ClassName') for a "
-                "custom Harbor BaseAgent subclass."
+                "custom Harbor BaseAgent subclass. Host agents must resolve "
+                "an opaque credential_ref during client construction."
             )
         },
     )
@@ -169,9 +170,8 @@ class HarborConfig:
         metadata={
             "help": (
                 "Extra static environment variables forwarded to AgentConfig.env. "
-                "Conflicting API-key env vars (e.g. OPENAI_API_KEY / ANTHROPIC_API_KEY) "
-                "are rejected for host-side agents; for container-installed agents, "
-                "per-session proxy API keys always take precedence."
+                "Host and installed agents reserve proxy credential and endpoint "
+                "variables. Configure remote routing with proxy_public_base_url."
             )
         },
     )
@@ -319,12 +319,9 @@ class HarborConfig:
         default=True,
         metadata={
             "help": (
-                "Legacy compatibility toggle for AgentTimeoutError. In graded "
-                "Harbor runs (the default), Harbor still runs the verifier after "
-                "AgentTimeoutError: valid measured scores (including 0.0) are "
-                "preserved, whereas missing/empty/invalid verifier grades are "
-                "always rejected as HarborSystemError before any timeout penalty "
-                "can apply."
+                "Accepted for compatibility with earlier configs. This flag has "
+                "no effect on graded trials. Measured grades after an agent timeout "
+                "are preserved and missing grades reject the sample."
             )
         },
     )

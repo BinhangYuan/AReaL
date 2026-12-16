@@ -47,8 +47,9 @@ rollouts/checkpoint, `0` collapse warnings, `0` OOMs, `0` Docker subnet errors):
   recorded `total_tests=1, passed=0`. Because `keep_trial_artifacts: failed` removed
   0-reward trial directories, the archive cannot distinguish pytest collection failures
   (which still write `reward.txt = 0`) from missing reward files converted by the older
-  verifier; the revised `TB1PassRatioVerifier` eliminates this ambiguity by propagating
-  missing/empty reward files as `HarborSystemError`.
+  verifier. The current `TB1PassRatioVerifier` propagates missing or empty reward file
+  errors. `HarborAgentWorkflow.run` rejects those samples with
+  `EpisodeOutcome(status="env_error")` and preserves measured zero grades.
 
 ______________________________________________________________________
 
@@ -71,12 +72,12 @@ train.py (HarborPPOConfig + fail-fast validate_harbor_runtime_config)
         │
   GroupedRolloutWorkflow (group_size = G, optional dynamic filter: filter_mixed_reward_group)
         │
-  OpenAIProxyWorkflow (inline mode, per-episode session API key sk-sess-*)
+  OpenAIProxyWorkflow (inline mode, per-episode session API key)
         ├──▶ ProxyRolloutServer (FastAPI) ◀──▶ SGLang (token IDs + logprobs + weight version)
         └──▶ HarborAgentWorkflow.run(data, base_url, api_key, session_id)
                   ├── loop-wide _LOOP_SEMAPHORES (caps global concurrent Docker trials)
                   └── Harbor Trial
-                        ├── Agent: Terminus2 / MiniSweAgent / CamelHarborAgent
+                        ├── Agent: ProxyTerminus2 / MiniSweAgent / CamelHarborAgent
                         ├── Environment: Docker container (auto-deleted per trial)
                         └── Verifier: standard reward.txt/reward.json or TB1PassRatioVerifier
 ```
@@ -95,7 +96,10 @@ train.py (HarborPPOConfig + fail-fast validate_harbor_runtime_config)
     `terminal-bench-sample@2.0`, `terminal-bench@2.0`).
   - `load_manifest_ordered_tasks` preserves exact Parquet/JSONL row ordering, canonical
     `source_task_id` before any manifest alias overwrites `task_id`, and per-task
-    `parser_name` metadata.
+    `parser_name` metadata. With `drop_last=true`, the training set must fill a batch.
+    If a manifest is shorter, lower `train_dataset.batch_size` or set
+    `harbor.min_train_items` to at least the batch size to allow cyclic padding. The
+    check runs before Docker prebuilds and worker allocation.
   - `train.py` enforces canonical task-identity disjointness
     (`check_train_eval_overlap`, checking resolved paths, `source_task_id`, and
     `task_id` independently across `harbor.eval_dataset_source` and
@@ -106,46 +110,43 @@ train.py (HarborPPOConfig + fail-fast validate_harbor_runtime_config)
 - **Startup guardrails & stall watchdog (`train.py`, `workflow.py`):** Before launching
   workers, `train.py` mints an ephemeral inline `admin_api_key` if left at the default,
   runs `validate_harbor_runtime_config` (verifying `environment_type`, agent class
-  resolution, rejecting conflicting API-key entries in host-side `harbor.agent_env`,
-  Tier 2b networking, and sampling temperature forwarding), installs a
-  `prepare_batch`-scoped `CollectionStallWatchdog` (polling local
-  `staleness_manager.get_stats().accepted` with a monotonic clock, excluding eval and
-  weight updates), and forwards separate `workflow_kwargs` (`config.gconfig`) and
-  `eval_workflow_kwargs` (`config.eval_gconfig`) to `PPOTrainer.train()`.
+  resolution, rejecting reserved credentials and endpoints in `harbor.agent_env`, Tier
+  2b networking, and sampling temperature forwarding), installs a `prepare_batch`-scoped
+  `CollectionStallWatchdog` (polling local `staleness_manager.get_stats().accepted` with
+  a monotonic clock, excluding eval and weight updates), and forwards separate
+  `workflow_kwargs` (`config.gconfig`) and `eval_workflow_kwargs`
+  (`config.eval_gconfig`) to `PPOTrainer.train()`.
 
 ### 2. Proxy-Isolated Rollout Execution & Credential Scoping (`workflow.py`)
 
 AReaL automatically detects `HarborAgentWorkflow.run(self, data, **extra_kwargs)` and
 wraps it in `OpenAIProxyWorkflow` (plus `GroupedRolloutWorkflow` when `n_samples > 1`):
 
-- **Per-session credential isolation (no `os.environ` mutation):** Concurrent rollouts
-  never touch process-wide environment variables, and explicit credential keys in
-  host-side `harbor.agent_env` are rejected at startup:
-  - **`CamelHarborAgent` (zero container leakage & zero disk persistence):** Stores the
-    per-session proxy key in a host-process ephemeral registry keyed by an opaque
-    `credential_ref` (declared on `CamelHarborOptions`, failing closed if missing or
-    expired, and released in `finally` across construction, failure, and cancellation).
-    The token never enters container `docker exec` env, `config.json`, or transcripts.
-  - **`Terminus2` & built-in host `llm_kwargs` agents (container-shell isolation +
-    post-trial redaction):** Omits `model_api_key_name` and `AgentConfig.env[key]` so
-    keys stay out of container `docker exec`/`tmux` shells and ignore ambient host
-    `OPENAI_API_KEY`, delivering the per-session key via `llm_kwargs["api_key"]`. Before
-    retaining trial artifacts on exit, a symlink-safe `_scrub_trial_artifacts` pass
-    redacts exact session tokens from `config.json`, `trajectory.json`, and logs and
-    reports any failed redactions. *(Note: unlike `CamelHarborAgent`'s prevention
-    guarantee, an abrupt hard crash such as `SIGKILL`/OOM can precede post-trial
-    redaction for `Terminus2`.)*
-  - **Tier 2 container-installed agents (`installed_agent=True`):** Injects
-    `AgentConfig.env[key]` (and `model_api_key_name` on Harbor `0.25–0.27`) so the
-    in-container CLI authenticates directly to AReaL's proxy.
-- **Protocol & Tier 1 / Tier 2 networking:** `resolve_api_format` and
-  `resolve_proxy_endpoint` normalize `/v1` suffixes per protocol
-  (`openai_chat_completions`, `openai_responses`, `anthropic_messages`). For
-  container-installed agents running inside local Docker (Tier 2a, e.g.
-  `mini-swe-agent`), loopback proxy URLs are automatically rewritten to a
-  container-reachable host IP (`container_proxy_host` or `gethostip()`) and added to
-  `AgentConfig.extra_allowed_hosts`. Remote cloud sandboxes with installed agents (Tier
-  2b) fail fast unless `harbor.proxy_public_base_url` is configured.
+- **Host-side credentials.** The built-in `terminus-2` recipe uses the example's
+  `ProxyTerminus2` subclass. Like `CamelHarborAgent`, it passes an opaque
+  `credential_ref` through Harbor's configuration. Only the host client resolves the
+  per-session key. Terminus-2 copies its client options at construction so the key stays
+  out of serialized options, ATIF trajectories and sandbox log uploads. The workflow
+  releases each reference on return, error or cancellation. Custom host agents must
+  declare and resolve a `credential_ref`. The launcher rejects conflicting credentials
+  and endpoint overrides. The Terminus-2 adapter overrides Harbor's private `_init_llm`
+  hook, so run the credential tests when upgrading Harbor.
+- **Installed agents.** The in-container client needs the session key in
+  `AgentConfig.env`. Use this mode only with trusted tasks and sandboxes. The workflow
+  scrubs retained local artifacts, including files left when removal fails. Cleanup
+  cannot protect files already copied elsewhere.
+- **Reserved environment variables.** For both host and installed agents, omit
+  `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_BASE`, `ANTHROPIC_AUTH_TOKEN`, `CODEX_API_KEY`
+  and `MSWEA_API_KEY` from `harbor.agent_env`, even when empty. The workflow supplies
+  the proxy connection for each session. Other environment settings are preserved.
+- **Proxy routes.** The inline worker accepts chat on `/v1/chat/completions`, OpenAI
+  Responses on `/responses` and Anthropic Messages on `/v1/messages`.
+  `resolve_proxy_endpoint` normalizes the base URL before each client appends its path.
+  For installed agents in local Docker, the workflow rewrites loopback hosts to
+  `container_proxy_host` or `gethostip()` and adds the resolved host to
+  `AgentConfig.extra_allowed_hosts`. Remote installed agents require
+  `harbor.proxy_public_base_url`.
 - **Global Docker concurrency cap (`_LOOP_SEMAPHORES`):** Because AReaL instantiates one
   `HarborAgentWorkflow` per rollout group, an instance-local semaphore would allow
   `n_groups × max_concurrent_trials` containers at once and exhaust Docker's default
@@ -154,8 +155,7 @@ wraps it in `OpenAIProxyWorkflow` (plus `GroupedRolloutWorkflow` when `n_samples
   `harbor.max_concurrent_trials` globally across all concurrent groups and eval waves.
 - **Shielded cleanup:** Wall-clock timeouts (`trial_timeout_sec`) and task cancellations
   run `asyncio.shield(trial._stop_agent_environment())` and clean up per-trial working
-  directories according to `keep_trial_artifacts` (`none` / `failed` / `all`), leaving
-  zero leaked containers.
+  directories according to `keep_trial_artifacts` (`none` / `failed` / `all`).
 
 ### 3. Multi-Turn Terminal Agent & Concat Token Export (`camel_harbor_agent.py`)
 
@@ -172,6 +172,9 @@ multi-turn Linux tasks natively over Harbor's async `BaseEnvironment.exec()`:
   - `shell_view` (`id`): reads the `tmux` pane or session log of a background command.
   - `shell_write_to_process` (`id`, `command`): sends input to a running `tmux` session
     or falls back to executing in that session's persisted cwd.
+- **Tool timeouts.** When a blocking command exceeds `command_timeout_sec`, the agent
+  can recover from the tool message. An earlier timeout raised by the environment marks
+  a transport failure and invalidates the sample.
 - **Clean vs. legacy prompt (`prompt_style`):** `prompt_style="clean"` (used in
   `tbench1_grpo_qwen35_4b_1gpu.yaml`) documents only the 4 real tools and their exact
   parameter schemas, avoiding Turn-1 `shell_view` wastes, `block=False` polling loops,
@@ -190,32 +193,25 @@ multi-turn Linux tasks natively over Harbor's async `BaseEnvironment.exec()`:
 
 ### 4. Verifier, Failure Classification & Dynamic Filtering (`tb1_pass_ratio_verifier.py`, `workflow.py`)
 
-- **Strict TB 1.0 binary verification & diagnostic pass-ratio
-  (`TB1PassRatioVerifier`):** Pre-cleans stale verifier outputs (`reward.txt`,
-  `reward.json`, `ctrf.json`, `test-stdout.txt`, `test-stderr.txt`) in the host verifier
-  directory before `super().verify()` (protecting shared-mount Docker setups across
-  Harbor `0.24–0.27`), propagates `RewardFileNotFoundError` and `RewardFileEmptyError`
-  directly (zero synthetic `0.0` scores), validates the raw source file before Pydantic
-  numeric coercion (rejecting JSON booleans, missing `reward` keys, and non-binary
-  values), keeps `binary_reward` and `all_passed` strictly authoritative (`reward`
-  defaults to `all_passed`; opt in to dense `pass_ratio` via
-  `use_pass_ratio_as_reward=True`), and records `pass_ratio`, `passed_tests`,
-  `total_tests`, and `verifier_disagreement` as diagnostics.
-- **Graded-only typed outcomes & infrastructure-over-model precedence (`workflow.py`):**
-  `HarborAgentWorkflow.run()` returns AReaL's typed `EpisodeOutcome(status="ok", ...)`
-  so proxy-close `system_error=True` signals reject corrupted samples while clean
-  measured zeros survive:
-  1. Infrastructure/sandbox transport failures (`HarborSandboxTransportError`,
-     `harbor_infra_error_code` on trial or step `agent_result.metadata`, non-allowlisted
-     trial/step exceptions, or Harbor `0.25–0.27` `reward_valid=False`) unconditionally
-     reject as `HarborSystemError` (`system_failure_reject`), taking precedence over
-     both populated verifier rewards and model penalties.
-  1. Valid measured verifier grades (`reward_valid` not `False` and no infrastructure
-     exception) are preserved — including genuinely measured `0.0` scores and valid
-     graded `AgentTimeoutError` / `NonZeroAgentExitCodeError` trials.
-  1. Missing or empty verifier grades on graded trials (including `AgentTimeoutError`
-     followed by a verifier crash/missing reward file) reject as `HarborSystemError`
-     before `agent_timeout_as_zero` can apply.
+- **TB1 grades.** The verifier clears stale files before grading. It validates JSON in
+  Harbor's parsing hook before numeric coercion and uses the same parsed verdict
+  throughout. Missing or empty files, JSON booleans, absent `reward` keys and nonbinary
+  grades invalidate the sample. `all_passed` follows the binary grade. Test counts and
+  `pass_ratio` are diagnostics unless dense shaping is explicitly enabled.
+- **Which samples reach training.** The workflow returns `EpisodeOutcome(status="ok")`
+  for measured grades, including zero and a valid grade after an agent timeout. It
+  checks all attempted step verifications before accepting a multi-step aggregate.
+  Missing step grades, invalid verifier results, infrastructure errors and
+  `reward_valid=False` produce `EpisodeOutcome(status="env_error")`. The proxy can
+  discard that slot even when it also reports a system error at session close. Healthy
+  siblings can finish while the group still meets its minimum. Each such rejection
+  contributes once to `harbor/disposition/system_failure_reject`. Cancellation and
+  workflow contract errors propagate.
+- **Artifact scores.** For verified `concat` episodes, the proxy's `artifact_reward`
+  policy preserves the task grade when the final assistant reply has no visible text
+  after tool use. A malformed final tool call still incurs a zero. Context overflow can
+  also override a grade. The `individual` preset retains AReaL's standard response
+  policy.
 - **Fixed-batch dynamic filtering & two-layer liveness (`workflow.py`, `train.py`):**
   `tbench1_grpo_qwen35_4b_1gpu.yaml` keeps `dynamic_bs: false` (always collecting 4
   accepted mixed-reward groups per PPO update via `filter_mixed_reward_group`). To
@@ -223,7 +219,9 @@ multi-turn Linux tasks natively over Harbor's async `BaseEnvironment.exec()`:
   1. Per-worker `WorkflowContractError` circuit breakers in `filter_mixed_reward_group`
      (`max_consecutive_rejections: 64`, scoped per `(run_key, pid)`) and
      `HarborAgentWorkflow.record_group_metrics` (`max_consecutive_unusable_groups: 32`,
-     catching unpruned `0`- and `1`-survivor groups before the filter is ever called).
+     counting consecutive unpruned groups with too few surviving slots before
+     filtering). A fresh run ID scopes counters across all workflow instances on the
+     same worker. Usable groups reset the streak and evaluation is excluded.
   1. Driver-side `CollectionStallWatchdog` in `train.py`
      (`max_collection_stall_seconds: 1800.0`, armed strictly during `prepare_batch` and
      reset on every increment of local `staleness_manager.get_stats().accepted`),
@@ -377,12 +375,21 @@ python3 examples/harbor/scripts/compare_tbench_alignment.py \
     --session-tracer-file /tmp/areal/experiments/logs/<user>/<exp>/<trial>/session_tracer/rollout/sessions-r0.jsonl \
     --trials-dir /tmp/areal/experiments/<exp>/<trial>/harbor_trials \
     --main-log /tmp/areal/experiments/logs/<user>/<exp>/<trial>/main.log \
+    --export-style concat \
+    --expected-eval-tasks-file examples/harbor/configs/eval_core10_tasks.txt \
     --expected-eval-tasks 10 \
     --expected-eval-repeats 3 \
     --expected-eval-checkpoints 0,5,10,15,20,25 \
     --output-dir /tmp/areal/experiments/audits/<name> \
     --expected-min-versions 25
 ```
+
+Use the task ID file for this historical split. Supply your own one-ID-per-line file
+when evaluating a different split. The audit checks for finite grades and identified
+attempts. With a session trace, `concat` expects one training row per exported session
+and checks submission capacity. Use `--export-style individual` for training dumps with
+multiple rows per episode. In that mode row counts cannot determine the number of
+missing slots. Evaluation expects one graded row per task and repeat.
 
 ### 4. Historical Terminal-Bench 1.0 Dataset Split & Migration Provenance
 
@@ -451,12 +458,14 @@ ______________________________________________________________________
 
 ## Testing & Verification
 
-Run the CPU-only unit test suite (requires no GPU or Docker; Harbor-dependent tests
-automatically skip when `harbor` is not installed, and all tests run with `0` skipped
-when `harbor` is installed):
+Run the CPU integration tests from the repository root with AReaL and its dependencies
+installed. Install the Harbor example dependencies for full coverage. If Harbor is
+absent, only tests that need it are skipped. Missing dependencies of an installed Harbor
+package surface as import errors. The audit tests can also run independently with
+`python -m unittest discover -s tests -p test_harbor_audit.py`.
 
 ```bash
-pytest -vv tests/test_harbor_workflow.py
+python -m unittest discover -s tests -p 'test_harbor*.py'
 ```
 
 ## Files
@@ -474,4 +483,6 @@ pytest -vv tests/test_harbor_workflow.py
 | `configs/tbench1_grpo_qwen35_4b_1gpu.yaml` | 1× H100 25-step Dr. GRPO + DAPO Clip-Higher TB 1.0 config (`dynamic_bs=false`, `CamelHarborAgent`, `TB1PassRatioVerifier`, stall guards)  |
 | `scripts/compare_tbench_alignment.py`      | Rollout JSONL auditor, tracer reconciler, collapse detector, held-out `eval-rollout` `pass@1 ± SE` aggregator, and 2/3-panel plotter      |
 | `harbor_tbench_reward.png`                 | Historical 25-step Dr. GRPO held-out `terminal-bench-core==0.1.1` `pass@1 ± SE` and exported-rollout audit curve (`Qwen/Qwen3.5-4B`)      |
-| `tests/test_harbor_workflow.py`            | CPU-only unit test suite covering config, dataset, workflow, agent, verifier, liveness/watchdog, credentials, audit script, and YAMLs     |
+| `terminus_agent.py`                        | Terminus-2 host client adapter for per-session credentials                                                                                |
+| `configs/eval_core10_tasks.txt`            | Expected task identities for the historical ten-task split                                                                                |
+| `tests/test_harbor*.py`                    | CPU-only unit test suite covering config, dataset, workflow, agent, verifier, liveness/watchdog, credentials, audit script, and YAMLs     |
