@@ -13,6 +13,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -65,13 +66,6 @@ from examples.harbor.dataset import (  # noqa: E402
     normalize_task_records,
     prebuild_docker_images,
     split_task_records,
-)
-from examples.harbor.online_driver import (  # noqa: E402
-    AReaLOnlineGatewayClient,
-    run_online_episode,
-)
-from examples.harbor.online_driver import (  # noqa: E402
-    parse_args as parse_online_driver_args,
 )
 from examples.harbor.scripts.compare_tbench_alignment import (  # noqa: E402
     audit_rollouts,
@@ -566,7 +560,8 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
         class FakeEnum(str):
             pass
 
-        # Modern Harbor schema populates first-class AgentConfig connection fields
+        # Modern Harbor schema for host-side Terminus2 omits model_api_key_name
+        # and env[OPENAI_API_KEY], passing api_key via llm_kwargs instead.
         conn, env, kwargs = _build_agent_connection_fields(
             agent_config_cls=ModernAgentConfig,
             agent_cls=FakeTerminusAgent,
@@ -577,17 +572,37 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             key_env_name="OPENAI_API_KEY",
             api_key="sk-sess-modern",
             skip_model_parsing=True,
+            installed_agent=False,
             model_api_format_cls=FakeEnum,
         )
         self.assertEqual(conn["base_url"], "http://10.0.0.2:8888/v1")
-        self.assertEqual(conn["model_api_key_name"], "OPENAI_API_KEY")
+        self.assertNotIn("model_api_key_name", conn)
         self.assertEqual(conn["model_api_format"], "openai_responses")
         self.assertTrue(conn["skip_model_parsing"])
-        self.assertEqual(env["OPENAI_API_KEY"], "sk-sess-modern")
+        self.assertNotIn("OPENAI_API_KEY", env)
         self.assertEqual(env["EXTRA"], "1")
+        self.assertEqual(kwargs["llm_kwargs"]["api_key"], "sk-sess-modern")
         self.assertNotIn("api_base", kwargs)
 
-        # Legacy Harbor 0.24.x schema delivers URL/key via env + Terminus options
+        # Tier 2 installed agent keeps model_api_key_name + env[OPENAI_API_KEY]
+        conn_inst, env_inst, _ = _build_agent_connection_fields(
+            agent_config_cls=ModernAgentConfig,
+            agent_cls=FakeTerminusAgent,
+            base_kwargs={},
+            base_env={},
+            resolved_base_url="http://172.17.0.1:8888/v1",
+            api_format="openai_chat_completions",
+            key_env_name="OPENAI_API_KEY",
+            api_key="sk-sess-installed",
+            skip_model_parsing=False,
+            installed_agent=True,
+            model_api_format_cls=FakeEnum,
+        )
+        self.assertEqual(conn_inst["model_api_key_name"], "OPENAI_API_KEY")
+        self.assertEqual(env_inst["OPENAI_API_KEY"], "sk-sess-installed")
+
+        # Legacy Harbor 0.24.x schema delivers URL/key via Terminus options
+        # without injecting OPENAI_API_KEY into container env.
         conn_l, env_l, kwargs_l = _build_agent_connection_fields(
             agent_config_cls=LegacyAgentConfig,
             agent_cls=FakeTerminusAgent,
@@ -598,11 +613,10 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             key_env_name="OPENAI_API_KEY",
             api_key="sk-sess-legacy",
             skip_model_parsing=False,
+            installed_agent=False,
         )
         self.assertEqual(conn_l, {})
-        self.assertEqual(env_l["OPENAI_API_KEY"], "sk-sess-legacy")
-        self.assertEqual(env_l["OPENAI_BASE_URL"], "http://10.0.0.2:8888/v1")
-        self.assertEqual(env_l["OPENAI_API_BASE"], "http://10.0.0.2:8888/v1")
+        self.assertNotIn("OPENAI_API_KEY", env_l)
         self.assertEqual(kwargs_l["api_base"], "http://10.0.0.2:8888/v1")
         self.assertEqual(kwargs_l["llm_kwargs"]["api_key"], "sk-sess-legacy")
         self.assertTrue(kwargs_l["use_responses_api"])
@@ -655,7 +669,10 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
                 api_key="sk-sess-t2",
                 session_id="sess-1",
             )
-            self.assertEqual(tc_t2.agent.env["OPENAI_API_KEY"], "sk-sess-t2")
+            # Host-side Terminus2 keeps session key out of AgentConfig.env /
+            # model_api_key_name and passes it through llm_kwargs["api_key"].
+            self.assertNotIn("OPENAI_API_KEY", tc_t2.agent.env)
+            self.assertEqual(tc_t2.agent.kwargs["llm_kwargs"]["api_key"], "sk-sess-t2")
             self.assertEqual(tc_t2.agent.extra_allowed_hosts, ["10.0.0.2"])
             self.assertFalse(tc_t2.agent.kwargs["enable_summarize"])
             self.assertAlmostEqual(tc_t2.agent.kwargs["temperature"], 0.8)
@@ -663,11 +680,8 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
 
             if has_modern_fields:
                 self.assertEqual(tc_t2.agent.base_url, "http://10.0.0.2:8888/v1")
-                self.assertEqual(tc_t2.agent.model_api_key_name, "OPENAI_API_KEY")
+                self.assertIsNone(getattr(tc_t2.agent, "model_api_key_name", None))
             else:
-                self.assertEqual(
-                    tc_t2.agent.env["OPENAI_BASE_URL"], "http://10.0.0.2:8888/v1"
-                )
                 self.assertEqual(
                     tc_t2.agent.kwargs["api_base"], "http://10.0.0.2:8888/v1"
                 )
@@ -789,7 +803,8 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
                     peak_active = max(peak_active, active)
                     try:
                         await asyncio.sleep(0.02)
-                        key = self.config.agent.env["OPENAI_API_KEY"]
+                        assert "OPENAI_API_KEY" not in self.config.agent.env
+                        key = self.config.agent.kwargs["llm_kwargs"]["api_key"]
                         seen_keys.append(key)
                         idx = int(key.rsplit("-", 1)[-1])
                         return _make_fake_trial_result(
@@ -804,11 +819,16 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             async def run_one(i: int) -> tuple[float, dict, dict]:
                 from examples.harbor.workflow import _EPISODE_METRICS
 
-                score = await wf.run(
+                raw_outcome = await wf.run(
                     {"task_id": f"task-{i}", "task_path": str(task_dir)},
                     base_url="http://10.0.0.1:9000",
                     api_key=f"sk-sess-{i}",
                     session_id=f"s-{i}",
+                )
+                score = (
+                    float(raw_outcome.reward)
+                    if hasattr(raw_outcome, "reward")
+                    else float(raw_outcome)
                 )
                 return (
                     score,
@@ -850,13 +870,16 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
                 trials_root=str(trials_base),
             )
 
-            async def run_with_exc(exc_type: str):
+            async def run_with_exc(exc_type: str, *, verifier_started: bool = False):
                 class FakeTrial:
                     def __init__(self, config):
                         self.config = config
 
                     async def run(self):
-                        return _make_fake_trial_result(exception_type=exc_type)
+                        res = _make_fake_trial_result(exception_type=exc_type)
+                        if not verifier_started:
+                            res.verifier = None
+                        return res
 
                 async def fake_create(cfg):
                     return FakeTrial(cfg)
@@ -872,9 +895,9 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
                         api_key="sk-sess-fail",
                     )
 
-            # Model failure -> HarborModelFailureError -> model_failure_zero (with >0 turns)
+            # Pure model limit failure where verifier did not run -> HarborModelFailureError
             with self.assertRaises(HarborModelFailureError) as ctx:
-                await run_with_exc("ContextWindowExceededError")
+                await run_with_exc("ContextWindowExceededError", verifier_started=False)
             self.assertEqual(
                 wf.classify_proxy_failure(ctx.exception, interaction_count=3),
                 "model_failure_zero",
@@ -888,9 +911,10 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
                 "system_failure_reject",
             )
 
-            # AgentTimeoutError respects agent_timeout_as_zero=True
-            with self.assertRaises(HarborModelFailureError):
-                await run_with_exc("AgentTimeoutError")
+            # Graded Harbor run: AgentTimeoutError with missing verifier grade
+            # rejects as HarborSystemError (timeout cannot hide a failed verifier).
+            with self.assertRaises(HarborSystemError):
+                await run_with_exc("AgentTimeoutError", verifier_started=True)
 
             # Infra failure -> HarborSystemError -> system_failure_reject -> reject slot
             with self.assertRaises(HarborSystemError) as sys_ctx:
@@ -940,10 +964,15 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
                 with patch.object(
                     harbor_trial_mod.Trial, "create", side_effect=fake_create
                 ):
-                    return await wf.run(
+                    raw_out = await wf.run(
                         {"task_id": "partial-ok-task", "task_path": str(task_dir)},
                         base_url="http://10.0.0.1:9000",
                         api_key="sk-sess-preserve",
+                    )
+                    return (
+                        float(raw_out.reward)
+                        if hasattr(raw_out, "reward")
+                        else float(raw_out)
                     )
 
             # 1. AgentTimeoutError with valid verifier rewards preserves reward
@@ -1139,10 +1168,15 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             with patch.object(
                 harbor_trial_mod.Trial, "create", side_effect=fake_create_ok
             ):
-                score = await wf.run(
+                raw_score = await wf.run(
                     {"task_id": "mr-1", "task_path": str(task_dir)},
                     base_url="http://10.0.0.1:9000",
                     api_key="sk-sess-mr",
+                )
+                score = (
+                    float(raw_score.reward)
+                    if hasattr(raw_score, "reward")
+                    else float(raw_score)
                 )
             self.assertAlmostEqual(score, 0.7)
             meta = wf.get_episode_metadata()
@@ -1191,196 +1225,6 @@ class TestHarborAgentWorkflow(unittest.IsolatedAsyncioTestCase):
             self.assertIn("harbor", doc, f"Missing 'harbor' section in {path.name}")
             cfg = HarborConfig(**doc["harbor"])
             self.assertTrue(cfg.agent_name)
-
-
-class TestOnlineDriver(unittest.IsolatedAsyncioTestCase):
-    def test_online_driver_parse_args(self) -> None:
-        parsed = parse_online_driver_args(
-            [
-                "--gateway-url",
-                "http://10.0.0.9:8090",
-                "--admin-key",
-                "test-admin",
-                "--dataset",
-                "terminal-bench@2.0",
-                "--agent",
-                "terminus-2",
-                "--env",
-                "daytona",
-                "--concurrency",
-                "8",
-                "--epochs",
-                "2",
-            ]
-        )
-        self.assertEqual(parsed.gateway_url, "http://10.0.0.9:8090")
-        self.assertEqual(parsed.admin_key, "test-admin")
-        self.assertEqual(parsed.concurrency, 8)
-        self.assertEqual(parsed.epochs, 2)
-
-    async def test_online_gateway_lifecycle_and_429_retry(self) -> None:
-        calls: list[tuple[str, str, dict | None, str]] = []
-        start_attempts = 0
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal start_attempts
-            auth = request.headers.get("Authorization", "")
-            body = json.loads(request.content.decode()) if request.content else None
-            calls.append((request.method, request.url.path, body, auth))
-
-            if request.url.path == "/health":
-                return httpx.Response(200, json={"status": "ok", "workers": 1})
-            if request.url.path == "/rl/start_session":
-                start_attempts += 1
-                if start_attempts == 1:
-                    return httpx.Response(429, json={"detail": "capacity full"})
-                return httpx.Response(
-                    200,
-                    json={
-                        "session_id": f"sess-{start_attempts}",
-                        "api_key": f"sk-sess-{start_attempts}",
-                    },
-                )
-            if request.url.path in ("/rl/set_reward", "/rl/end_session"):
-                return httpx.Response(200, json={"ok": True})
-            return httpx.Response(404)
-
-        transport = httpx.MockTransport(handler)
-        client = httpx.AsyncClient(transport=transport)
-
-        class StubWorkflow:
-            def __init__(self, outcome):
-                self.outcome = outcome
-
-            async def run(self, data, **extra_kwargs):
-                if isinstance(self.outcome, Exception):
-                    raise self.outcome
-                return self.outcome
-
-        record = {"task_id": "demo-task", "task_path": "/tmp/demo-task"}
-
-        async with AReaLOnlineGatewayClient(
-            "http://gateway.local:8090",
-            "secret-admin",
-            http_client=client,
-        ) as gw:
-            with patch(
-                "examples.harbor.online_driver.asyncio.sleep", return_value=None
-            ):
-                health = await gw.health_check()
-                self.assertEqual(health["workers"], 1)
-
-                # 1. Success path (hits 429 on first start_session then retries)
-                _, reward, err = await run_online_episode(
-                    gw, StubWorkflow(0.75), record
-                )  # type: ignore[arg-type]
-                self.assertAlmostEqual(reward, 0.75)
-                self.assertIsNone(err)
-
-                # 2. Model failure -> sets reward 0.0 and ends session
-                _, reward_m, err_m = await run_online_episode(
-                    gw,
-                    StubWorkflow(
-                        HarborModelFailureError(
-                            "overflow", exception_type="ContextWindowExceededError"
-                        )
-                    ),  # type: ignore[arg-type]
-                    record,
-                )
-                self.assertAlmostEqual(reward_m, 0.0)
-                self.assertIn("model_failure", err_m or "")
-
-                # 3. System failure -> does NOT set reward, still ends session
-                _, reward_s, err_s = await run_online_episode(
-                    gw,
-                    StubWorkflow(
-                        HarborSystemError(
-                            "docker down", exception_type="EnvironmentStartTimeoutError"
-                        )
-                    ),  # type: ignore[arg-type]
-                    record,
-                )
-                self.assertIsNone(reward_s)
-                self.assertIn("system_failure", err_s or "")
-
-        await client.aclose()
-
-        set_reward_calls = [c for c in calls if c[1] == "/rl/set_reward"]
-        end_session_calls = [c for c in calls if c[1] == "/rl/end_session"]
-        self.assertEqual(len(set_reward_calls), 2)
-        self.assertAlmostEqual(set_reward_calls[0][2]["reward"], 0.75)
-        self.assertAlmostEqual(set_reward_calls[1][2]["reward"], 0.0)
-        self.assertEqual(len(end_session_calls), 3)
-
-    async def test_online_driver_handles_start_session_and_set_reward_errors(
-        self,
-    ) -> None:
-        from examples.harbor.online_driver import run_online_loop
-
-        calls: list[str] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            calls.append(request.url.path)
-            if request.url.path == "/rl/start_session":
-                return httpx.Response(500, text="gateway down")
-            return httpx.Response(200, json={"ok": True})
-
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            async with AReaLOnlineGatewayClient(
-                "http://gateway.local:8090", "secret", http_client=client
-            ) as gw:
-                _, rew, err = await run_online_episode(
-                    gw,
-                    SimpleNamespace(run=AsyncMock(return_value=1.0)),  # type: ignore[arg-type]
-                    {"task_id": "t1", "task_path": "/tmp/t1"},
-                )
-        self.assertIsNone(rew)
-        self.assertIn("unexpected:", err or "")
-        self.assertNotIn("/rl/end_session", calls)
-
-        calls2: list[str] = []
-
-        def handler_reward_fail(request: httpx.Request) -> httpx.Response:
-            calls2.append(request.url.path)
-            if request.url.path == "/rl/start_session":
-                return httpx.Response(
-                    200, json={"session_id": "s1", "api_key": "sk-s1"}
-                )
-            if request.url.path == "/rl/set_reward":
-                return httpx.Response(503, text="unavailable")
-            return httpx.Response(200, json={"ok": True})
-
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(handler_reward_fail)
-        ) as client:
-            async with AReaLOnlineGatewayClient(
-                "http://gateway.local:8090", "secret", http_client=client
-            ) as gw:
-                _, rew2, err2 = await run_online_episode(
-                    gw,
-                    SimpleNamespace(run=AsyncMock(return_value=0.8)),  # type: ignore[arg-type]
-                    {"task_id": "t2", "task_path": "/tmp/t2"},
-                )
-        self.assertIsNone(rew2)
-        self.assertIn("set_reward_failed:", err2 or "")
-        self.assertIn("/rl/end_session", calls2)
-
-        with patch(
-            "examples.harbor.online_driver.load_harbor_task_records"
-        ) as mock_load:
-            args = parse_online_driver_args(
-                [
-                    "--gateway-url",
-                    "http://gateway.local:8090",
-                    "--admin-key",
-                    "",
-                    "--dataset",
-                    "/nonexistent/should-not-be-loaded",
-                ]
-            )
-            with self.assertRaises(ValueError):
-                await run_online_loop(args)
-            mock_load.assert_not_called()
 
 
 class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
@@ -1600,7 +1444,8 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             (1, 2),
         )
 
-        # 2. CTRF JSON precedence + encourage_completion_reward
+        # 2. CTRF JSON precedence: generic 'reward' defaults to authoritative
+        # binary all_passed; opt-in use_pass_ratio_as_reward=True exposes dense shaping.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ctrf = root / "ctrf.json"
@@ -1612,30 +1457,41 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             res = compute_pass_ratio_rewards(
                 test_output="", ctrf_path=ctrf, base_binary_reward=0.0
             )
-            self.assertAlmostEqual(res["reward"], 0.75)
+            self.assertAlmostEqual(res["reward"], 0.0)
             self.assertAlmostEqual(res["pass_ratio"], 0.75)
             self.assertAlmostEqual(res["all_passed"], 0.0)
+            self.assertAlmostEqual(res["verifier_disagreement"], 0.0)
+
+            res_dense = compute_pass_ratio_rewards(
+                test_output="",
+                ctrf_path=ctrf,
+                base_binary_reward=0.0,
+                use_pass_ratio_as_reward=True,
+            )
+            self.assertAlmostEqual(res_dense["reward"], 0.75)
 
             res_full = compute_pass_ratio_rewards(
                 test_output="=== 5 passed in 0.10s ===",
                 base_binary_reward=1.0,
                 encourage_completion_reward=True,
+                use_pass_ratio_as_reward=True,
             )
             self.assertAlmostEqual(res_full["reward"], 2.0)
             self.assertAlmostEqual(res_full["pass_ratio"], 1.0)
             self.assertAlmostEqual(res_full["all_passed"], 1.0)
 
-            # 3. TB1PassRatioVerifier.verify() writes reward.json
+            # 3. TB1PassRatioVerifier.verify() writes reward.json with authoritative binary verdict
             verifier_dir = root / "verifier"
             verifier_dir.mkdir()
             stdout_path = verifier_dir / "test-stdout.txt"
-            stdout_path.write_text("==== 2 passed, 2 failed in 0.20s ====\n")
             reward_json_path = verifier_dir / "reward.json"
+            reward_txt_path = verifier_dir / "reward.txt"
 
             fake_trial_paths = SimpleNamespace(
                 verifier_dir=verifier_dir,
                 test_stdout_path=stdout_path,
                 reward_json_path=reward_json_path,
+                reward_txt_path=reward_txt_path,
             )
 
             verifier = TB1PassRatioVerifier(
@@ -1646,17 +1502,20 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             )
 
             async def fake_super_verify(self_arg):
+                stdout_path.write_text("==== 2 passed, 2 failed in 0.20s ====\n")
+                reward_txt_path.write_text("0\n")
                 return VerifierResult(rewards={"reward": 0.0})
 
             with patch.object(Verifier, "verify", fake_super_verify):
                 v_result = await verifier.verify()
 
-            self.assertAlmostEqual(v_result.rewards["reward"], 0.5)
+            self.assertAlmostEqual(v_result.rewards["reward"], 0.0)
             self.assertAlmostEqual(v_result.rewards["pass_ratio"], 0.5)
             self.assertAlmostEqual(v_result.rewards["all_passed"], 0.0)
+            self.assertAlmostEqual(v_result.rewards["binary_reward"], 0.0)
             self.assertTrue(reward_json_path.is_file())
 
-            # 3b. Missing/empty reward.txt still computes pass_ratio from test stdout
+            # 3b. Missing/empty reward.txt MUST propagate (never synthesize 0.0)
             from harbor.verifier.verifier import (
                 RewardFileEmptyError,
                 RewardFileNotFoundError,
@@ -1665,13 +1524,12 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             for err_cls in (RewardFileNotFoundError, RewardFileEmptyError):
 
                 async def fake_super_missing(self_arg, _err_cls=err_cls):
+                    stdout_path.write_text("==== 2 passed in 0.10s ====\n")
                     raise _err_cls("no reward.txt written")
 
                 with patch.object(Verifier, "verify", fake_super_missing):
-                    fallback_res = await verifier.verify()
-                self.assertAlmostEqual(fallback_res.rewards["reward"], 0.5)
-                self.assertAlmostEqual(fallback_res.rewards["pass_ratio"], 0.5)
-                self.assertAlmostEqual(fallback_res.rewards["binary_reward"], 0.0)
+                    with self.assertRaises(err_cls):
+                        await verifier.verify()
 
             # 4. HarborAgentWorkflow wires custom CamelHarborAgent + TB1PassRatioVerifier
             task_dir = _write_minimal_task(root, "tb1-task")
@@ -2452,6 +2310,1197 @@ class TestTerminalBenchAlignmentComponents(unittest.IsolatedAsyncioTestCase):
             written = write_audit_outputs(summary, Path(tmp) / "out", plot_curve=False)
             self.assertIn("eval_metrics_csv", written)
             self.assertTrue(Path(written["eval_metrics_csv"]).is_file())
+
+
+class TestV4RemediationHardening(unittest.IsolatedAsyncioTestCase):
+    """Regression suite for all v4 remediation plan contracts (A1, A2, A3, C1–C3)."""
+
+    @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
+    async def test_a1_typed_episode_outcome_and_proxy_system_error_rejection(
+        self,
+    ) -> None:
+        from dataclasses import dataclass
+
+        from examples.harbor.workflow import _make_ok_outcome
+
+        # Verify _make_ok_outcome returns typed EpisodeOutcome when env_api is importable
+        @dataclass
+        class DummyEpisodeOutcome:
+            status: str = "ok"
+            reward: float | None = None
+
+        fake_env_api = SimpleNamespace(EpisodeOutcome=DummyEpisodeOutcome)
+        with patch.dict(sys.modules, {"areal.api.env_api": fake_env_api}):
+            ok_one = _make_ok_outcome(1.0)
+            ok_zero = _make_ok_outcome(0.0)
+        self.assertIsInstance(ok_one, DummyEpisodeOutcome)
+        self.assertEqual(ok_one.status, "ok")
+        self.assertAlmostEqual(ok_one.reward, 1.0)
+        self.assertEqual(ok_zero.status, "ok")
+        self.assertAlmostEqual(ok_zero.reward, 0.0)
+
+        # Mirror OpenAIProxyWorkflow's proxy-close rejection gate (proxy/workflow.py:733):
+        # typed EpisodeOutcome(status="ok") rejects when proxy_client.system_error=True,
+        # while a clean measured zero (system_error=False) survives.
+        def _proxy_rejects(outcome: Any, *, system_error: bool) -> bool:
+            is_typed = isinstance(outcome, DummyEpisodeOutcome)
+            env_err = is_typed and outcome.status == "env_error"
+            return env_err or (system_error and is_typed)
+
+        self.assertTrue(_proxy_rejects(ok_one, system_error=True))
+        self.assertFalse(_proxy_rejects(ok_zero, system_error=False))
+
+        # When full AReaL runtime is available (e.g. areal-runtime:dev-sglang),
+        # verify HarborAgentWorkflow.run() returns a genuine areal.api.env_api.EpisodeOutcome.
+        if HAS_AREAL_CLI:
+            from areal.api.env_api import EpisodeOutcome as RealEpisodeOutcome
+
+            with tempfile.TemporaryDirectory() as tmp:
+                task_dir = _write_minimal_task(Path(tmp), "outcome-task")
+                wf = HarborAgentWorkflow(
+                    harbor_config=HarborConfig(
+                        agent_name="terminus-2",
+                        environment_type="docker",
+                        keep_trial_artifacts="none",
+                    ),
+                    trials_root=str(Path(tmp) / "trials"),
+                )
+
+                class OkTrial:
+                    async def run(self):
+                        return _make_fake_trial_result(rewards={"reward": 0.0})
+
+                async def fake_create(cfg):
+                    return OkTrial()
+
+                with patch.object(
+                    harbor_trial_mod.Trial, "create", side_effect=fake_create
+                ):
+                    res = await wf.run(
+                        {"task_id": "outcome-task", "task_path": str(task_dir)},
+                        base_url="http://10.0.0.1:9000",
+                        api_key="sk-sess-real-outcome",
+                    )
+                self.assertIsInstance(res, RealEpisodeOutcome)
+                self.assertEqual(res.status, "ok")
+                self.assertAlmostEqual(res.reward, 0.0)
+
+    @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
+    async def test_a1_camel_sandbox_transport_error_vs_malformed_tool_args(
+        self,
+    ) -> None:
+        from harbor.models.agent.context import AgentContext
+
+        from examples.harbor.camel_harbor_agent import (
+            SANDBOX_TRANSPORT_ERROR_CODE,
+            HarborSandboxTransportError,
+        )
+
+        # 1. Malformed tool JSON stays model-recoverable (returned as tool output string)
+        turn = {"n": 0}
+
+        def _handler_malformed(request: httpx.Request) -> httpx.Response:
+            turn["n"] += 1
+            if turn["n"] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_bad_json",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "shell_exec",
+                                                "arguments": "{not valid json",
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    },
+                )
+            body = json.loads(request.content.decode())
+            self.assertIn("Tool execution error", body["messages"][-1]["content"])
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"role": "assistant", "content": "recovered"}}
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 4},
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = httpx.AsyncClient(
+                transport=httpx.MockTransport(_handler_malformed)
+            )
+            agent = CamelHarborAgent(
+                logs_dir=Path(tmp),
+                model_name="openai/default",
+                api_base="http://127.0.0.1:9000/v1",
+                llm_kwargs={"api_key": "sk-test-a1"},
+                http_client=client,
+            )
+            ctx_ok = AgentContext()
+            await agent.run(
+                "do task",
+                SimpleNamespace(exec=AsyncMock()),  # type: ignore[arg-type]
+                ctx_ok,
+            )
+            await client.aclose()
+            self.assertIsNone(ctx_ok.metadata)
+
+            # 2. Sandbox transport failure sets context.metadata (even when initially None)
+            # and raises HarborSandboxTransportError out of run().
+            def _handler_exec(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_crash",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "shell_exec",
+                                                "arguments": json.dumps(
+                                                    {"id": "s1", "command": "ls"}
+                                                ),
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    },
+                )
+
+            async def _crashing_exec(*args, **kwargs):
+                raise OSError("docker daemon socket disconnected")
+
+            client2 = httpx.AsyncClient(transport=httpx.MockTransport(_handler_exec))
+            agent2 = CamelHarborAgent(
+                logs_dir=Path(tmp) / "logs2",
+                model_name="openai/default",
+                api_base="http://127.0.0.1:9000/v1",
+                llm_kwargs={"api_key": "sk-test-a1b"},
+                http_client=client2,
+            )
+            ctx_crash = AgentContext()
+            self.assertIsNone(ctx_crash.metadata)
+            with self.assertRaises(HarborSandboxTransportError):
+                await agent2.run(
+                    "do task",
+                    SimpleNamespace(exec=_crashing_exec),  # type: ignore[arg-type]
+                    ctx_crash,
+                )
+            await client2.aclose()
+            self.assertIsInstance(ctx_crash.metadata, dict)
+            self.assertEqual(
+                ctx_crash.metadata.get("harbor_infra_error_code"),
+                SANDBOX_TRANSPORT_ERROR_CODE,
+            )
+
+    @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
+    async def test_a1_infra_error_precedence_over_rewards_and_model_penalties(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task_dir = _write_minimal_task(root, "a1-prec-task")
+            wf = HarborAgentWorkflow(
+                harbor_config=HarborConfig(
+                    agent_name="terminus-2",
+                    environment_type="docker",
+                    keep_trial_artifacts="none",
+                    agent_timeout_as_zero=True,
+                ),
+                trials_root=str(root / "trials"),
+            )
+
+            async def _run_result(fake_result: Any):
+                class StubTrial:
+                    async def run(self):
+                        return fake_result
+
+                async def fake_create(cfg):
+                    return StubTrial()
+
+                with patch.object(
+                    harbor_trial_mod.Trial, "create", side_effect=fake_create
+                ):
+                    return await wf.run(
+                        {"task_id": "a1-prec-task", "task_path": str(task_dir)},
+                        base_url="http://10.0.0.1:9000",
+                        api_key="sk-sess-a1-prec",
+                    )
+
+            # 1. Harbor 0.25-0.27 reward_valid=False with populated reward -> rejected!
+            r_invalid = _make_fake_trial_result(
+                rewards={"reward": 1.0}, exception_type="ApiRateLimitError"
+            )
+            r_invalid.reward_valid = False
+            with self.assertRaises(HarborSystemError) as ctx1:
+                await _run_result(r_invalid)
+            self.assertTrue(
+                wf.should_reject_failed_sample(
+                    ctx1.exception,
+                    wf.classify_proxy_failure(ctx1.exception, interaction_count=5),
+                )
+            )
+
+            # 2. Lost sandbox connection (HarborSandboxTransportError / OSError) EVEN WITH
+            # reward_valid=True and populated reward=1.0 -> rejected!
+            for exc_name in ("HarborSandboxTransportError", "OSError"):
+                r_transport = _make_fake_trial_result(
+                    rewards={"reward": 1.0}, exception_type=exc_name
+                )
+                r_transport.reward_valid = True
+                with self.assertRaises(HarborSystemError):
+                    await _run_result(r_transport)
+
+            # 3. Step-local agent_result.metadata infra error code with reward_valid=True -> rejected!
+            r_step_meta = _make_fake_trial_result(rewards={"reward": 1.0})
+            r_step_meta.reward_valid = True
+            r_step_meta.step_results = [
+                SimpleNamespace(
+                    step_name="step0",
+                    exception_info=None,
+                    agent_result=SimpleNamespace(
+                        metadata={"harbor_infra_error_code": "sandbox_transport_error"}
+                    ),
+                )
+            ]
+            with self.assertRaises(HarborSystemError):
+                await _run_result(r_step_meta)
+
+            # 4. Early model error + later step-level NetworkConnectionError -> rejected!
+            r_early_model_late_net = _make_fake_trial_result(
+                exception_type="ContextWindowExceededError"
+            )
+            r_early_model_late_net.verifier = None
+            r_early_model_late_net.step_results = [
+                SimpleNamespace(
+                    step_name="step1",
+                    exception_info=SimpleNamespace(
+                        exception_type="NetworkConnectionError",
+                        exception_message="reset by peer",
+                    ),
+                    agent_result=None,
+                )
+            ]
+            with self.assertRaises(HarborSystemError) as ctx_net:
+                await _run_result(r_early_model_late_net)
+            self.assertEqual(ctx_net.exception.exception_type, "NetworkConnectionError")
+
+            # 5. AgentTimeoutError followed by missing reward file (empty verifier_result)
+            # -> rejected as HarborSystemError (never turned into 0.0 model penalty)!
+            r_to_missing = _make_fake_trial_result(exception_type="AgentTimeoutError")
+            r_to_missing.reward_valid = False
+            with self.assertRaises(HarborSystemError):
+                await _run_result(r_to_missing)
+
+            # Harbor 0.24 path (reward_valid absent) with AgentTimeoutError & no rewards -> rejected!
+            r_to_missing_24 = _make_fake_trial_result(
+                exception_type="AgentTimeoutError"
+            )
+            with self.assertRaises(HarborSystemError):
+                await _run_result(r_to_missing_24)
+
+            # 6. Valid graded AgentTimeoutError (0.0 and 1.0) and clean measured 0.0 survive!
+            for expected_val in (0.0, 1.0):
+                r_to_ok = _make_fake_trial_result(
+                    rewards={"reward": expected_val},
+                    exception_type="AgentTimeoutError",
+                )
+                r_to_ok.reward_valid = True
+                out = await _run_result(r_to_ok)
+                val = float(out.reward) if hasattr(out, "reward") else float(out)
+                self.assertAlmostEqual(val, expected_val)
+
+            r_clean_zero = _make_fake_trial_result(rewards={"reward": 0.0})
+            r_clean_zero.reward_valid = True
+            out_zero = await _run_result(r_clean_zero)
+            val_zero = (
+                float(out_zero.reward)
+                if hasattr(out_zero, "reward")
+                else float(out_zero)
+            )
+            self.assertAlmostEqual(val_zero, 0.0)
+
+    @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
+    async def test_a2_tb1_verifier_raw_binary_json_booleans_and_preclean(self) -> None:
+        from harbor.models.verifier.result import VerifierResult
+        from harbor.verifier.verifier import (
+            RewardFileEmptyError,
+            RewardFileNotFoundError,
+            Verifier,
+        )
+
+        from examples.harbor.tb1_pass_ratio_verifier import (
+            preclean_verifier_dir,
+            validate_raw_tb1_reward_files,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "verifier"
+            vdir.mkdir()
+            reward_json = vdir / "reward.json"
+            reward_txt = vdir / "reward.txt"
+            stdout_path = vdir / "test-stdout.txt"
+            ctrf_path = vdir / "ctrf.json"
+
+            # 1. Raw JSON booleans MUST be rejected BEFORE Pydantic coercion!
+            for raw_bool in (True, False):
+                reward_json.write_text(json.dumps({"reward": raw_bool}))
+                # Confirm Harbor's own Verifier._parse_reward_json / VerifierResult
+                # would otherwise coerce bool into numeric 1/0, whereas our validator rejects it.
+                with self.assertRaises(ValueError):
+                    validate_raw_tb1_reward_files(reward_json, reward_txt)
+
+                fake_paths = SimpleNamespace(
+                    verifier_dir=vdir,
+                    reward_json_path=reward_json,
+                    reward_txt_path=reward_txt,
+                    test_stdout_path=stdout_path,
+                )
+                verifier = TB1PassRatioVerifier(
+                    task=SimpleNamespace(),  # type: ignore[arg-type]
+                    trial_paths=fake_paths,  # type: ignore[arg-type]
+                    environment=SimpleNamespace(),  # type: ignore[arg-type]
+                )
+
+                async def _super_writes_bool(self_arg, _b=raw_bool):
+                    reward_json.write_text(json.dumps({"reward": _b}))
+                    # Real Harbor VerifierResult coerces bool -> int/float!
+                    return VerifierResult(rewards={"reward": _b})
+
+                with patch.object(Verifier, "verify", _super_writes_bool):
+                    with self.assertRaises(ValueError):
+                        await verifier.verify()
+
+            # 2. JSON missing 'reward', non-binary 0.5, and text 'true' rejected
+            for bad_json in ({"score": 1}, {"reward": 0.5}, {"reward": 2}):
+                reward_json.write_text(json.dumps(bad_json))
+                with self.assertRaises(ValueError):
+                    validate_raw_tb1_reward_files(reward_json, reward_txt)
+            reward_json.unlink()
+
+            for bad_txt in ("0.5\n", "true\n", "2\n"):
+                reward_txt.write_text(bad_txt)
+                with self.assertRaises(ValueError):
+                    validate_raw_tb1_reward_files(reward_json, reward_txt)
+            reward_txt.write_text("   \n")
+            with self.assertRaises(RewardFileEmptyError):
+                validate_raw_tb1_reward_files(reward_json, reward_txt)
+
+            # 3. Stale/agent-planted reward.json & ctrf.json (Harbor 0.24 hijack)
+            # are wiped BEFORE super().verify(), and conflicting stdout cannot flip 0 -> 1.
+            reward_json.write_text(json.dumps({"reward": 1}))
+            ctrf_path.write_text(
+                json.dumps({"results": {"summary": {"tests": 3, "passed": 3}}})
+            )
+            fake_paths = SimpleNamespace(
+                verifier_dir=vdir,
+                reward_json_path=reward_json,
+                reward_txt_path=reward_txt,
+                test_stdout_path=stdout_path,
+            )
+            verifier = TB1PassRatioVerifier(
+                task=SimpleNamespace(),  # type: ignore[arg-type]
+                trial_paths=fake_paths,  # type: ignore[arg-type]
+                environment=SimpleNamespace(),  # type: ignore[arg-type]
+            )
+
+            async def _super_after_clean(self_arg):
+                # Preclean must have removed stale reward.json & ctrf.json before test.sh runs!
+                self.assertFalse(reward_json.exists())
+                self.assertFalse(ctrf_path.exists())
+                stdout_path.write_text("==== 5 passed in 0.12s ====\n")
+                reward_txt.write_text("0\n")
+                return VerifierResult(rewards={"reward": 0.0})
+
+            with patch.object(Verifier, "verify", _super_after_clean):
+                out = await verifier.verify()
+            self.assertAlmostEqual(out.rewards["binary_reward"], 0.0)
+            self.assertAlmostEqual(out.rewards["all_passed"], 0.0)
+            self.assertAlmostEqual(out.rewards["reward"], 0.0)
+            self.assertAlmostEqual(out.rewards["verifier_disagreement"], 1.0)
+
+            # 4. Distinct missing-file vs empty-file exceptions propagate untouched
+            preclean_verifier_dir(vdir)
+            for err_cls in (RewardFileNotFoundError, RewardFileEmptyError):
+
+                async def _raise_err(self_arg, _cls=err_cls):
+                    stdout_path.write_text("==== 3 passed in 0.1s ====\n")
+                    raise _cls("missing/empty")
+
+                with patch.object(Verifier, "verify", _raise_err):
+                    with self.assertRaises(err_cls):
+                        await verifier.verify()
+
+    def test_a3_startup_guard_filter_circuit_breaker_and_unusable_groups(self) -> None:
+        from examples.harbor.train import validate_dynamic_filter_config
+        from examples.harbor.workflow import (
+            filter_mixed_reward_group,
+            reset_mixed_reward_filter_state,
+        )
+
+        # 1. Startup guard rejects n_samples < 2 with filter_mixed_reward_group
+        with self.assertRaises(ValueError):
+            validate_dynamic_filter_config(
+                "examples.harbor.workflow.filter_mixed_reward_group", 1
+            )
+        validate_dynamic_filter_config(
+            "examples.harbor.workflow.filter_mixed_reward_group", 2
+        )
+
+        # 2. filter_mixed_reward_group aborts on all-zero and all-one streaks
+        reset_mixed_reward_filter_state("test-all0")
+        for _ in range(3):
+            self.assertFalse(
+                filter_mixed_reward_group(
+                    {"rewards": [0.0, 0.0, 0.0, 0.0]},
+                    max_consecutive_rejections=4,
+                    run_key="test-all0",
+                )
+            )
+        with self.assertRaises(Exception):
+            filter_mixed_reward_group(
+                {"rewards": [0.0, 0.0, 0.0, 0.0]},
+                max_consecutive_rejections=4,
+                run_key="test-all0",
+            )
+
+        reset_mixed_reward_filter_state("test-all1")
+        for _ in range(2):
+            self.assertFalse(
+                filter_mixed_reward_group(
+                    {"rewards": [1.0, 1.0]},
+                    max_consecutive_rejections=3,
+                    run_key="test-all1",
+                )
+            )
+        with self.assertRaises(Exception):
+            filter_mixed_reward_group(
+                {"rewards": [1.0, 1.0]},
+                max_consecutive_rejections=3,
+                run_key="test-all1",
+            )
+
+        # 3. Intermittent mixed group resets streak and continues
+        reset_mixed_reward_filter_state("test-recover")
+        for _ in range(2):
+            self.assertFalse(
+                filter_mixed_reward_group(
+                    {"rewards": [0.0, 0.0]},
+                    max_consecutive_rejections=3,
+                    run_key="test-recover",
+                )
+            )
+        self.assertTrue(
+            filter_mixed_reward_group(
+                {"rewards": [0.0, 1.0]},
+                max_consecutive_rejections=3,
+                run_key="test-recover",
+            )
+        )
+        for _ in range(2):
+            self.assertFalse(
+                filter_mixed_reward_group(
+                    {"rewards": [1.0, 1.0]},
+                    max_consecutive_rejections=3,
+                    run_key="test-recover",
+                )
+            )
+
+        # 4. record_group_metrics catches all-missing (0 survivors) & singleton (1 survivor)
+        # streams even when filter_mixed_reward_group is never invoked!
+        wf = HarborAgentWorkflow(
+            harbor_config=HarborConfig(max_consecutive_unusable_groups=3)
+        )
+        wf.record_group_metrics({}, [None, None, None, None], 4)
+        wf.record_group_metrics({}, [1.0, None, None, None], 4)
+        # Intermittent usable group resets streak
+        wf.record_group_metrics({}, [1.0, 0.0, None, None], 4)
+        wf.record_group_metrics({}, [None, None, None, None], 4)
+        wf.record_group_metrics({}, [0.0, None, None, None], 4)
+        with self.assertRaises(Exception):
+            wf.record_group_metrics({}, [None, None, None, None], 4)
+
+    def test_a3_prepare_batch_watchdog_progress_reset_stall_and_cleanup(self) -> None:
+        import threading
+        import time
+
+        from examples.harbor.train import install_collection_stall_watchdog
+
+        class FakeStalenessManager:
+            def __init__(self) -> None:
+                self.lock = threading.Lock()
+                self.accepted = 0
+                self.rejected = 0
+                self.running = 2
+                self.enqueued = 0
+
+            def get_stats(self):
+                with self.lock:
+                    return SimpleNamespace(
+                        accepted=self.accepted,
+                        rejected=self.rejected,
+                        running=self.running,
+                        enqueued=self.enqueued,
+                    )
+
+        class FakeDispatcher:
+            def __init__(self) -> None:
+                self.failed_event = threading.Event()
+                self.failure: Exception | None = None
+
+            def fail(self, exc: Exception) -> None:
+                self.failure = exc
+                self.failed_event.set()
+
+        # 1. Slow-but-progressing batch: total time > max_stall_seconds, but each
+        # acceptance arrives before max_stall_seconds -> completes without abort!
+        sm1 = FakeStalenessManager()
+        disp1 = FakeDispatcher()
+        actor1 = SimpleNamespace()
+
+        def _slow_progressing_prepare(*args, **kwargs):
+            for _ in range(3):
+                time.sleep(0.08)
+                with sm1.lock:
+                    sm1.accepted += 1
+            return ["ok"]
+
+        actor1.prepare_batch = _slow_progressing_prepare
+        trainer1 = SimpleNamespace(
+            actor=actor1,
+            rollout=SimpleNamespace(staleness_manager=sm1, dispatcher=disp1),
+        )
+        handle1 = install_collection_stall_watchdog(
+            trainer1, max_stall_seconds=0.16, poll_interval_seconds=0.02
+        )
+        # Total ~0.24s > 0.16s, but max gap ~0.08s < 0.16s -> no false abort!
+        self.assertEqual(trainer1.actor.prepare_batch(), ["ok"])
+        self.assertFalse(disp1.failed_event.is_set())
+        self.assertFalse(handle1["last_watchdog"].triggered)
+        self.assertEqual(handle1["armed_calls"], 1)
+
+        # Outside prepare_batch (e.g. eval or weight update), watchdog is disarmed!
+        time.sleep(0.22)
+        self.assertFalse(disp1.failed_event.is_set())
+        handle1["restore"]()
+
+        # 2. Stalled batch (pruned groups / hung RPC / zero acceptances): triggers
+        # dispatcher.fail(), wakes blocked collector, and runs cleanup cleanly!
+        sm2 = FakeStalenessManager()
+        disp2 = FakeDispatcher()
+        cleaned_up = {"done": False}
+        actor2 = SimpleNamespace()
+
+        def _stalled_prepare(*args, **kwargs):
+            try:
+                if disp2.failed_event.wait(timeout=2.0):
+                    assert disp2.failure is not None
+                    raise disp2.failure
+                return []
+            finally:
+                cleaned_up["done"] = True
+
+        actor2.prepare_batch = _stalled_prepare
+        trainer2 = SimpleNamespace(
+            actor=actor2,
+            rollout=SimpleNamespace(staleness_manager=sm2, dispatcher=disp2),
+        )
+        handle2 = install_collection_stall_watchdog(
+            trainer2, max_stall_seconds=0.10, poll_interval_seconds=0.02
+        )
+        with self.assertRaises(RuntimeError) as err_ctx:
+            trainer2.actor.prepare_batch()
+        self.assertIn("stalled", str(err_ctx.exception).lower())
+        self.assertTrue(handle2["last_watchdog"].triggered)
+        self.assertTrue(cleaned_up["done"])
+        handle2["restore"]()
+
+    def test_c1_source_id_preservation_identity_split_and_overlap_guard(self) -> None:
+        from examples.harbor.dataset import check_train_eval_overlap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks_root = root / "tasks"
+            _write_minimal_task(tasks_root, "alpha", multi_step=True)
+            _write_minimal_task(tasks_root, "beta")
+            _write_minimal_task(tasks_root, "gamma")
+            # Manifest repeats alpha twice (once by dir name, once by task_id demo/alpha)
+            manifest = root / "manifest.jsonl"
+            manifest.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"task_name": "alpha"}),
+                        json.dumps({"task_name": "demo/alpha"}),
+                        json.dumps({"task_name": "beta"}),
+                        json.dumps({"task_name": "gamma"}),
+                    ]
+                )
+                + "\n"
+            )
+            ordered = load_manifest_ordered_tasks(manifest, tasks_root)
+            self.assertEqual(ordered[0]["source_task_id"], "demo/alpha")
+            self.assertEqual(ordered[0]["task_id"], "alpha")
+            self.assertEqual(ordered[1]["source_task_id"], "demo/alpha")
+
+            # Same-directory manifest aliases must NEVER straddle train/val split!
+            for seed in range(10):
+                tr, va = split_task_records(ordered, val_split_ratio=0.5, seed=seed)
+                check_train_eval_overlap(tr, va)
+
+            # Same task copied under two different roots also kept together and caught!
+            copy_root = root / "copy_root"
+            _write_minimal_task(copy_root, "alpha")
+            copy_recs = discover_local_tasks(copy_root)
+            combined = ordered + copy_recs
+            for seed in range(5):
+                tr, va = split_task_records(combined, val_split_ratio=0.5, seed=seed)
+                check_train_eval_overlap(tr, va)
+
+            # Explicit overlap check catches both identical paths and copied same-ID tasks
+            with self.assertRaises(ValueError):
+                check_train_eval_overlap(ordered, copy_recs)
+            with self.assertRaises(ValueError):
+                check_train_eval_overlap(ordered[:1], ordered[1:2])
+
+    def test_c1_c2_eval_completeness_slot_parsing_tracer_and_overflow_events(
+        self,
+    ) -> None:
+        from examples.harbor.scripts.compare_tbench_alignment import (
+            load_session_tracer_groups,
+            parse_main_log_context_overflow_sessions,
+            parse_session_repeat_slot,
+            summarize_eval_rollouts,
+        )
+
+        # Retry-suffixed session IDs parse original repeat slot accurately
+        self.assertEqual(parse_session_repeat_slot("12:2-abcdef"), 2)
+        self.assertEqual(parse_session_repeat_slot("12:2:retry3-abcdef"), 2)
+        self.assertIsNone(parse_session_repeat_slot("no-slot"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            eval_root = root / "eval-rollout"
+            v0 = eval_root / "0"
+            v0.mkdir(parents=True)
+
+            # 1. Missing repeat: A=[1,1,1], B=[0] -> equal_task=0.5, pooled=0.75 (NOT 0.8333!)
+            # Plus duplicate session_id detected BEFORE dedup!
+            def _eval_row(tid: int, tname: str, slot: int, sid: str, rew: float):
+                return json.dumps(
+                    {
+                        "task_id": tid,
+                        "sample_idx": slot,
+                        "session_id": sid,
+                        "reward": rew,
+                        "prompt_len": 10,
+                        "seqlen": 25,
+                        "completion": "ok",
+                        "segments": [{"role": "gen", "text": "ok"}],
+                        "metadata": {
+                            "harbor_task_id": tname,
+                            "harbor_rewards": {"all_passed": rew, "pass_ratio": rew},
+                        },
+                    }
+                )
+
+            (v0 / "0.jsonl").write_text(
+                "\n".join(
+                    [
+                        _eval_row(0, "task-a", 0, "0:0-aaa", 1.0),
+                        _eval_row(0, "task-a", 1, "0:1:attempt2-bbb", 1.0),
+                        _eval_row(0, "task-a", 2, "0:2-ccc", 1.0),
+                        # Duplicate session_id must be flagged before deduplication!
+                        _eval_row(0, "task-a", 2, "0:2-ccc", 1.0),
+                    ]
+                )
+                + "\n"
+            )
+            (v0 / "1.jsonl").write_text(
+                _eval_row(1, "task-b", 0, "1:0-ddd", 0.0) + "\n"
+            )
+
+            ckpts = summarize_eval_rollouts(
+                eval_root,
+                expected_tasks={"task-a", "task-b", "task-c"},
+                expected_task_count=3,
+                expected_repeats=3,
+            )
+            self.assertEqual(len(ckpts), 1)
+            ck = ckpts[0]
+            self.assertAlmostEqual(ck["equal_task_pass1"], 0.5)
+            self.assertAlmostEqual(ck["pooled_pass1"], 0.75)
+            self.assertEqual(ck["duplicate_session_count"], 1)
+            self.assertEqual(ck["missing_expected_tasks"], ["task-c"])
+            self.assertIn("task-b", ck["incomplete_tasks"])
+            self.assertTrue(len(ck["audit_errors"]) >= 3)
+
+            # 2. Training audit: original_reward-first admission, zero-row tracer group,
+            # unknown requested_slots when tracer absent, and main-log overflow events!
+            main_log = root / "main.log"
+            main_log.write_text(
+                "ProxyRolloutServer WARNING: Session 10:0-ovf1 exceeded its context window: 21000 > 20480\n"
+                "ProxyRolloutServer WARNING: Session 10:1-ovf2 exceeded its context window: 21000 > 20480\n"
+            )
+            ovf_sids = parse_main_log_context_overflow_sessions(main_log)
+            self.assertEqual(ovf_sids, {"10:0-ovf1", "10:1-ovf2"})
+
+            tracer_path = root / "sessions-r0.jsonl"
+            tracer_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "task_id": 10,
+                                "session_id": 1,
+                                "role": "rollout",
+                                "status": "accepted",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "task_id": 10,
+                                "session_id": 2,
+                                "role": "rollout",
+                                "status": "accepted",
+                            }
+                        ),
+                        # Group 11 had 2 requested slots but 0 exported rows!
+                        json.dumps(
+                            {
+                                "task_id": 11,
+                                "session_id": 3,
+                                "role": "rollout",
+                                "status": "rejected",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "task_id": 11,
+                                "session_id": 4,
+                                "role": "rollout",
+                                "status": "rejected",
+                            }
+                        ),
+                    ]
+                )
+                + "\n"
+            )
+            tracer_groups = load_session_tracer_groups(tracer_path)
+
+            train_recs = [
+                {
+                    "_version_dir": 0,
+                    "task_id": 10,
+                    "session_id": "10:0-ovf1",
+                    # Context-overflow override: verifier passed (1.0), effective reward=0.0
+                    "reward": 0.0,
+                    "original_reward": 0.0,
+                    "prompt_len": 10,
+                    "seqlen": 50,
+                    "completion": "ok",
+                    "metadata": {
+                        "harbor_task_id": "t10",
+                        "harbor_rewards": {"all_passed": 1.0, "pass_ratio": 1.0},
+                    },
+                },
+                {
+                    "_version_dir": 0,
+                    "task_id": 10,
+                    "session_id": "10:1-ok2",
+                    "reward": 1.0,
+                    "original_reward": 1.0,
+                    "prompt_len": 10,
+                    "seqlen": 50,
+                    "completion": "ok",
+                    "metadata": {
+                        "harbor_task_id": "t10",
+                        "harbor_rewards": {"all_passed": 1.0, "pass_ratio": 1.0},
+                    },
+                },
+            ]
+
+            # Without tracer: requested_slots must be None (unknown)
+            summary_no_tracer = audit_rollouts(
+                train_recs,
+                expected_min_versions=1,
+                eval_checkpoints=ckpts,
+                expected_eval_checkpoints=[0, 5],
+            )
+            self.assertFalse(summary_no_tracer["passed"])
+            self.assertIsNone(
+                summary_no_tracer["population_summary"]["requested_slots"]
+            )
+            self.assertTrue(
+                any(
+                    "Missing expected eval checkpoint" in e
+                    for e in summary_no_tracer["errors"]
+                )
+            )
+
+            # With tracer & overflow log: reconciles zero-row group 11 & separates overrides vs overflows
+            summary_with_tracer = audit_rollouts(
+                train_recs,
+                expected_min_versions=1,
+                session_tracer_groups=tracer_groups,
+                overflow_session_ids=ovf_sids,
+            )
+            self.assertTrue(summary_with_tracer["passed"])
+            pop = summary_with_tracer["population_summary"]
+            self.assertEqual(pop["requested_slots"], 4)
+            self.assertEqual(pop["exported_rows"], 2)
+            self.assertEqual(pop["zero_row_submitted_groups"], [11])
+            self.assertEqual(pop["reward_override_count"], 1)
+            self.assertEqual(pop["context_overflow_event_count"], 1)
+            self.assertEqual(pop["exported_verifier_passes"], 2)
+            self.assertEqual(pop["exported_effective_passes"], 1)
+
+    @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
+    async def test_c3_camel_credential_ref_concurrency_and_zero_persistence(
+        self,
+    ) -> None:
+        from harbor.agents.factory import AgentFactory
+        from harbor.models.agent.context import AgentContext
+        from pydantic import ValidationError
+
+        from examples.harbor.camel_harbor_agent import (
+            CamelHarborOptions,
+            register_ephemeral_credential,
+            release_ephemeral_credential,
+            resolve_ephemeral_credential,
+        )
+
+        # 1. CamelHarborOptions accepts credential_ref and still forbids unknown keys
+        opts = CamelHarborOptions(credential_ref="cred-test")
+        self.assertEqual(opts.credential_ref, "cred-test")
+        with self.assertRaises(ValidationError):
+            CamelHarborOptions(nonexistent_extra_option=True)  # type: ignore[call-arg]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task_dir = _write_minimal_task(root, "camel-cred-task")
+
+            # 2. Missing/expired credential_ref fails closed EVEN when ambient key is set!
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-wrong-ambient"}):
+                bad_agent = CamelHarborAgent(
+                    logs_dir=root / "bad_logs",
+                    model_name="openai/default",
+                    api_base="http://127.0.0.1:9000/v1",
+                    credential_ref="cred-missing-expired",
+                )
+                with self.assertRaises(ValueError):
+                    bad_agent._resolve_endpoint_and_key()
+
+            # 3. Real AgentFactory + two simultaneous CamelHarborAgent sessions under both
+            # absent AND conflicting ambient OPENAI_API_KEY -> zero secret in env/kwargs/disk!
+            for ambient in (None, "sk-wrong-ambient"):
+                env_patch = {"OPENAI_API_KEY": ambient} if ambient is not None else {}
+                clear_keys = ambient is None
+                with patch.dict(os.environ, env_patch, clear=False):
+                    if clear_keys:
+                        os.environ.pop("OPENAI_API_KEY", None)
+                    wf = HarborAgentWorkflow(
+                        harbor_config=HarborConfig(
+                            agent_name="camel-harbor-agent",
+                            agent_import_path="examples.harbor.camel_harbor_agent:CamelHarborAgent",
+                            environment_type="docker",
+                        )
+                    )
+                    ref_a = register_ephemeral_credential("sk-sess-camel-a")
+                    ref_b = register_ephemeral_credential("sk-sess-camel-b")
+                    try:
+                        tc_a = wf.build_trial_config(
+                            task_path=task_dir,
+                            task_id="camel-cred-task",
+                            trials_dir=root / "t_a",
+                            base_url="http://127.0.0.1:9001",
+                            api_key="sk-sess-camel-a",
+                            credential_ref=ref_a,
+                        )
+                        tc_b = wf.build_trial_config(
+                            task_path=task_dir,
+                            task_id="camel-cred-task",
+                            trials_dir=root / "t_b",
+                            base_url="http://127.0.0.1:9001",
+                            api_key="sk-sess-camel-b",
+                            credential_ref=ref_b,
+                        )
+                        # Zero secrets in AgentConfig.env, kwargs, or serialized config JSON!
+                        for tc, secret in (
+                            (tc_a, "sk-sess-camel-a"),
+                            (tc_b, "sk-sess-camel-b"),
+                        ):
+                            self.assertNotIn("OPENAI_API_KEY", tc.agent.env)
+                            self.assertNotIn(secret, tc.model_dump_json())
+
+                        logs_a = root / f"logs_a_{ambient}"
+                        logs_b = root / f"logs_b_{ambient}"
+                        logs_a.mkdir(exist_ok=True)
+                        logs_b.mkdir(exist_ok=True)
+                        agent_a = AgentFactory.create_agent_from_config(
+                            tc_a.agent, logs_dir=logs_a
+                        )
+                        agent_b = AgentFactory.create_agent_from_config(
+                            tc_b.agent, logs_dir=logs_b
+                        )
+
+                        seen_auth: list[str] = []
+
+                        def _auth_handler(req: httpx.Request) -> httpx.Response:
+                            seen_auth.append(req.headers.get("Authorization", ""))
+                            return httpx.Response(
+                                200,
+                                json={
+                                    "choices": [
+                                        {
+                                            "message": {
+                                                "role": "assistant",
+                                                "content": "done",
+                                            }
+                                        }
+                                    ],
+                                    "usage": {
+                                        "prompt_tokens": 5,
+                                        "completion_tokens": 2,
+                                    },
+                                },
+                            )
+
+                        client_a = httpx.AsyncClient(
+                            transport=httpx.MockTransport(_auth_handler)
+                        )
+                        client_b = httpx.AsyncClient(
+                            transport=httpx.MockTransport(_auth_handler)
+                        )
+                        agent_a._injected_http_client = client_a
+                        agent_b._injected_http_client = client_b
+                        await asyncio.gather(
+                            agent_a.run(
+                                "hi",
+                                SimpleNamespace(exec=AsyncMock()),  # type: ignore[arg-type]
+                                AgentContext(),
+                            ),
+                            agent_b.run(
+                                "hi",
+                                SimpleNamespace(exec=AsyncMock()),  # type: ignore[arg-type]
+                                AgentContext(),
+                            ),
+                        )
+                        await client_a.aclose()
+                        await client_b.aclose()
+                        self.assertEqual(
+                            sorted(seen_auth),
+                            ["Bearer sk-sess-camel-a", "Bearer sk-sess-camel-b"],
+                        )
+                        # Transcripts must contain zero secrets!
+                        for lg, sec in (
+                            (logs_a, "sk-sess-camel-a"),
+                            (logs_b, "sk-sess-camel-b"),
+                        ):
+                            transcript = (
+                                lg / "camel_harbor_transcript.json"
+                            ).read_text()
+                            self.assertNotIn(sec, transcript)
+                    finally:
+                        release_ephemeral_credential(ref_a)
+                        release_ephemeral_credential(ref_b)
+
+            # 4. credential_ref released on Trial.create failure AND on CancelledError
+            wf_life = HarborAgentWorkflow(
+                harbor_config=HarborConfig(
+                    agent_name="camel-harbor-agent",
+                    agent_import_path="examples.harbor.camel_harbor_agent:CamelHarborAgent",
+                    environment_type="docker",
+                    keep_trial_artifacts="none",
+                ),
+                trials_root=str(root / "life_trials"),
+            )
+            captured_refs: list[str] = []
+
+            async def _fail_create(cfg):
+                captured_refs.append(cfg.agent.kwargs["credential_ref"])
+                raise RuntimeError("docker unavailable")
+
+            with patch.object(
+                harbor_trial_mod.Trial, "create", side_effect=_fail_create
+            ):
+                with self.assertRaises(RuntimeError):
+                    await wf_life.run(
+                        {"task_id": "camel-cred-task", "task_path": str(task_dir)},
+                        base_url="http://127.0.0.1:9001",
+                        api_key="sk-sess-create-fail",
+                    )
+            self.assertEqual(len(captured_refs), 1)
+            with self.assertRaises(ValueError):
+                resolve_ephemeral_credential(captured_refs[0])
+
+            class HangingTrial:
+                def __init__(self, cfg):
+                    captured_refs.append(cfg.agent.kwargs["credential_ref"])
+
+                async def run(self):
+                    await asyncio.sleep(10)
+
+            async def _create_hang(cfg):
+                return HangingTrial(cfg)
+
+            with patch.object(
+                harbor_trial_mod.Trial, "create", side_effect=_create_hang
+            ):
+                task = asyncio.create_task(
+                    wf_life.run(
+                        {"task_id": "camel-cred-task", "task_path": str(task_dir)},
+                        base_url="http://127.0.0.1:9001",
+                        api_key="sk-sess-cancel",
+                    )
+                )
+                await asyncio.sleep(0.05)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertEqual(len(captured_refs), 2)
+            with self.assertRaises(ValueError):
+                resolve_ephemeral_credential(captured_refs[1])
+
+    @unittest.skipUnless(HAS_HARBOR, "harbor package not installed")
+    async def test_c3_terminus2_ambient_isolation_agent_env_rejection_and_scrubbing(
+        self,
+    ) -> None:
+        from harbor.agents.factory import AgentFactory
+
+        from examples.harbor.workflow import (
+            _scrub_trial_artifacts,
+            validate_harbor_runtime_config,
+        )
+
+        # 1. Conflicting credential env vars in explicit host-side agent_env are rejected
+        with self.assertRaises(ValueError):
+            validate_harbor_runtime_config(
+                HarborConfig(
+                    agent_name="terminus-2",
+                    agent_env={"OPENAI_API_KEY": "sk-leaked"},
+                )
+            )
+        with self.assertRaises(ValueError):
+            validate_harbor_runtime_config(
+                HarborConfig(
+                    agent_name="camel-harbor-agent",
+                    agent_import_path="examples.harbor.camel_harbor_agent:CamelHarborAgent",
+                    agent_env={"ANTHROPIC_API_KEY": "sk-leaked"},
+                )
+            )
+
+        # 2. Terminus2 uses explicit per-session key even under absent or conflicting ambient env
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task_dir = _write_minimal_task(root, "t2-cred-task")
+            for ambient in (None, "sk-wrong-ambient"):
+                with patch.dict(
+                    os.environ,
+                    {"OPENAI_API_KEY": ambient} if ambient is not None else {},
+                    clear=False,
+                ):
+                    if ambient is None:
+                        os.environ.pop("OPENAI_API_KEY", None)
+                    wf = HarborAgentWorkflow(
+                        harbor_config=HarborConfig(
+                            agent_name="terminus-2",
+                            environment_type="docker",
+                        )
+                    )
+                    tc = wf.build_trial_config(
+                        task_path=task_dir,
+                        task_id="t2-cred-task",
+                        trials_dir=root / f"t2_{ambient}",
+                        base_url="http://10.0.0.2:8888",
+                        api_key="sk-sess-t2-real",
+                    )
+                    self.assertNotIn("OPENAI_API_KEY", tc.agent.env)
+                    logs_dir = root / f"t2_logs_{ambient}"
+                    logs_dir.mkdir(exist_ok=True)
+                    t2 = AgentFactory.create_agent_from_config(
+                        tc.agent, logs_dir=logs_dir
+                    )
+                    self.assertEqual(
+                        t2._llm._llm_kwargs.get("api_key"), "sk-sess-t2-real"
+                    )
+
+            # 3. _scrub_trial_artifacts redacts live trial files, skips symlinks safely,
+            # and reports unreadable/unwritable failed redactions explicitly!
+            secret = "sk-sess-scrub-me-12345"
+            outside = root / "outside_target.txt"
+            outside.write_text(f"untouched {secret}\n")
+
+            trial_dir = root / "retained_trial"
+            (trial_dir / "agent").mkdir(parents=True)
+            cfg_file = trial_dir / "config.json"
+            traj_file = trial_dir / "agent" / "trajectory.json"
+            log_file = trial_dir / "trial.log"
+            cfg_file.write_text(json.dumps({"llm_kwargs": {"api_key": secret}}))
+            traj_file.write_text(json.dumps({"extra": {"api_key": secret}}))
+            log_file.write_text(f"auth header Bearer {secret}\n")
+            link_path = trial_dir / "escape_link.txt"
+            link_path.symlink_to(outside)
+
+            failed_scrubs = _scrub_trial_artifacts(trial_dir, {secret})
+            self.assertEqual(failed_scrubs, [])
+            for p in (cfg_file, traj_file, log_file):
+                content = p.read_text()
+                self.assertNotIn(secret, content)
+                self.assertIn("[REDACTED]", content)
+            # Symlink target outside trial_dir MUST NOT be touched!
+            self.assertIn(secret, outside.read_text())
+
+            # Failed redaction (unwritable file) must be reported explicitly
+            ro_file = trial_dir / "readonly.log"
+            ro_file.write_text(f"leaked {secret}\n")
+            ro_file.chmod(0o444)
+            try:
+                failed_ro = _scrub_trial_artifacts(trial_dir, {secret})
+                # Root/superuser may ignore 0444; skip assertion only if running as root
+                if os.geteuid() != 0:
+                    self.assertEqual(failed_ro, [str(ro_file)])
+            finally:
+                ro_file.chmod(0o644)
+
+            # 4. Installed-agent control (mini-swe-agent) still receives env key
+            wf_inst = HarborAgentWorkflow(
+                harbor_config=HarborConfig(
+                    agent_name="mini-swe-agent",
+                    environment_type="docker",
+                    container_proxy_host="host.docker.internal",
+                )
+            )
+            tc_inst = wf_inst.build_trial_config(
+                task_path=task_dir,
+                task_id="t2-cred-task",
+                trials_dir=root / "t_inst",
+                base_url="http://127.0.0.1:8888",
+                api_key="sk-sess-installed-ctrl",
+            )
+            self.assertEqual(
+                tc_inst.agent.env["OPENAI_API_KEY"], "sk-sess-installed-ctrl"
+            )
 
 
 if __name__ == "__main__":

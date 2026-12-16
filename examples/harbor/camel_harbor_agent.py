@@ -22,8 +22,11 @@ import base64
 import datetime
 import importlib.util
 import json
+import os
 import re
 import shlex
+import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -66,7 +69,10 @@ try:
     _MODEL_CONNECTION: Any = ModelConnectionSpec(
         base_url_destination_names={"default": None},
         agent_provider_access=ProviderAccess(
-            api_key_candidate_names=["OPENAI_API_KEY"],
+            # Keep host-side session credentials out of Harbor's extra_env /
+            # container scoped_exec_env; CamelHarborAgent resolves per-session
+            # secrets via in-process credential_ref (or llm_kwargs / env on CLI).
+            api_key_candidate_names=[],
             base_url_candidate_names=["OPENAI_BASE_URL", "OPENAI_API_BASE"],
         ),
         supported_api_formats=[ModelApiFormat.OPENAI_CHAT_COMPLETIONS],
@@ -89,6 +95,43 @@ _XML_PARAM_PAIR_RE = re.compile(
 )
 _SESSION_DIR = "/tmp/.camel_harbor_sessions"
 _SAFE_SESSION_RE = re.compile(r"[^A-Za-z0-9._-]+")
+SANDBOX_TRANSPORT_ERROR_CODE = "sandbox_transport_error"
+
+_EPHEMERAL_CREDENTIAL_LOCK = threading.Lock()
+_EPHEMERAL_CREDENTIALS: dict[str, str] = {}
+
+
+class HarborSandboxTransportError(RuntimeError):
+    """Infrastructure/sandbox transport failure raised by ``CamelHarborAgent``."""
+
+    error_code: str = SANDBOX_TRANSPORT_ERROR_CODE
+
+
+def register_ephemeral_credential(api_key: str) -> str:
+    """Store a per-session secret in process memory and return an opaque reference."""
+    if not api_key:
+        raise ValueError("api_key must not be empty.")
+    ref = f"cred-{uuid.uuid4().hex}"
+    with _EPHEMERAL_CREDENTIAL_LOCK:
+        _EPHEMERAL_CREDENTIALS[ref] = str(api_key)
+    return ref
+
+
+def resolve_ephemeral_credential(ref: str) -> str:
+    """Resolve an opaque in-process credential reference, failing closed if absent."""
+    with _EPHEMERAL_CREDENTIAL_LOCK:
+        secret = _EPHEMERAL_CREDENTIALS.get(ref)
+    if not secret:
+        raise ValueError(f"Missing or expired ephemeral credential reference: {ref!r}.")
+    return secret
+
+
+def release_ephemeral_credential(ref: str | None) -> None:
+    """Remove an ephemeral credential reference from process memory."""
+    if not ref:
+        return
+    with _EPHEMERAL_CREDENTIAL_LOCK:
+        _EPHEMERAL_CREDENTIALS.pop(ref, None)
 
 
 # OpenAI function-calling schemas matching CAMEL TerminalToolkit's 4 exposed tools.
@@ -230,6 +273,13 @@ class CamelHarborOptions(AgentOptions):
     """Typed options for :class:`CamelHarborAgent`."""
 
     api_base: str | None = Field(default=None, description="Proxy OpenAI base URL.")
+    credential_ref: str | None = Field(
+        default=None,
+        description=(
+            "Opaque handle into the host-process ephemeral credential registry. "
+            "Keeps per-session proxy tokens out of container env and trial files."
+        ),
+    )
     llm_kwargs: dict[str, Any] | None = Field(
         default=None, description="Optional LLM kwargs (e.g. api_key)."
     )
@@ -393,7 +443,12 @@ class CamelHarborAgent(BaseAgent):
         return "0.1.0"
 
     async def setup(self, environment: BaseEnvironment) -> None:
-        await environment.exec(command=f"mkdir -p {shlex.quote(_SESSION_DIR)}")
+        try:
+            await environment.exec(command=f"mkdir -p {shlex.quote(_SESSION_DIR)}")
+        except Exception as exc:
+            raise HarborSandboxTransportError(
+                f"Sandbox transport error during setup: {type(exc).__name__}: {exc}"
+            ) from exc
 
     def _resolve_endpoint_and_key(self) -> tuple[str, str]:
         base_url = (
@@ -402,16 +457,23 @@ class CamelHarborAgent(BaseAgent):
             or self._extra_env.get("OPENAI_BASE_URL")
             or self._extra_env.get("OPENAI_API_BASE")
         )
-        api_key = (self.options.llm_kwargs or {}).get("api_key") or self._extra_env.get(
-            "OPENAI_API_KEY"
-        )
+        if self.options.credential_ref is not None:
+            # Fail closed when an ephemeral credential reference was configured:
+            # never fall back to llm_kwargs, extra_env, or ambient os.environ.
+            api_key = resolve_ephemeral_credential(self.options.credential_ref)
+        else:
+            api_key = (
+                (self.options.llm_kwargs or {}).get("api_key")
+                or self._extra_env.get("OPENAI_API_KEY")
+                or os.environ.get("OPENAI_API_KEY")
+            )
         if not base_url:
             raise ValueError(
                 "CamelHarborAgent requires base_url / api_base / OPENAI_BASE_URL."
             )
         if not api_key:
             raise ValueError(
-                "CamelHarborAgent requires api_key via llm_kwargs or extra_env."
+                "CamelHarborAgent requires api_key via credential_ref, llm_kwargs, or extra_env."
             )
         return str(base_url).rstrip("/"), str(api_key)
 
@@ -699,11 +761,37 @@ class CamelHarborAgent(BaseAgent):
                             raise ValueError(
                                 "Tool arguments must decode to a JSON object."
                             )
-                        tool_output = await self._execute_tool(
-                            environment, tool_name, parsed_args
-                        )
-                    except Exception as exc:
+                    except (
+                        json.JSONDecodeError,
+                        TypeError,
+                        ValueError,
+                        KeyError,
+                    ) as exc:
                         tool_output = f"Tool execution error ({tool_name}): {exc}"
+                    else:
+                        try:
+                            tool_output = await self._execute_tool(
+                                environment, tool_name, parsed_args
+                            )
+                        except Exception as exc:
+                            existing_meta = getattr(context, "metadata", None)
+                            merged_meta = (
+                                dict(existing_meta)
+                                if isinstance(existing_meta, dict)
+                                else {}
+                            )
+                            merged_meta["harbor_infra_error_code"] = (
+                                SANDBOX_TRANSPORT_ERROR_CODE
+                            )
+                            merged_meta["harbor_infra_error"] = (
+                                f"{type(exc).__name__}: {exc}"
+                            )
+                            if hasattr(context, "metadata"):
+                                context.metadata = merged_meta
+                            raise HarborSandboxTransportError(
+                                f"Sandbox transport error during {tool_name}: "
+                                f"{type(exc).__name__}: {exc}"
+                            ) from exc
 
                     messages.append(
                         {

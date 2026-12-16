@@ -1,22 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Dense pass-ratio Harbor Verifier aligned with AReaL/examples/terminal_bench.
+"""Strict Terminal-Bench 1.0 Harbor Verifier with diagnostic pass-ratio telemetry.
 
-Harbor's default ``harbor tasks migrate`` writes binary ``0`` or ``1`` to
-``/logs/verifier/reward.txt``. In contrast, ``examples/terminal_bench`` computes
-dense partial credit ``pass_ratio = passed_tests / total_tests`` via
-``ParserFactory`` (+ optional ``+1.0`` completion bonus when
-``encourage_completion_reward=True``).
+Harbor's migrated TB 1.0 verifier scripts write binary ``0`` or ``1`` to
+``/logs/verifier/reward.txt``. ``TB1PassRatioVerifier`` subclasses Harbor's
+``Verifier`` to:
 
-``TB1PassRatioVerifier`` subclasses Harbor's ``Verifier`` to run the standard
-task verifier script and then compute both ``pass_ratio`` and ``all_passed``
-from CTRF JSON, ``terminal_bench.parsers.ParserFactory`` (if installed), or
-pytest summary output — persisting all dimensions to ``reward.json``.
+1. Pre-clean stale verifier output files (``reward.txt``, ``reward.json``,
+   ``ctrf.json``, ``test-stdout.txt``, ``test-stderr.txt``) in the host
+   verifier directory before running ``super().verify()`` (guaranteeing stale
+   file removal in shared-mount Docker setups across Harbor 0.24–0.27).
+2. Require an explicit, current binary verdict (numeric ``0`` or ``1``)
+   validated from the raw source file before Pydantic numeric coercion (so raw
+   JSON booleans, missing/empty files, missing ``reward`` keys, and non-binary
+   values are rejected as verifier failures rather than turned into synthetic
+   zeros).
+3. Keep parsed test counts (``pass_ratio``, ``passed_tests``, ``total_tests``,
+   ``verifier_disagreement``) strictly diagnostic so stdout or CTRF parsing can
+   never override ``binary_reward`` or ``all_passed``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -24,8 +32,17 @@ from typing import Any
 from harbor.models.verifier.result import VerifierResult
 from harbor.verifier.verifier import (
     RewardFileEmptyError,
-    RewardFileNotFoundError,
     Verifier,
+)
+
+logger = logging.getLogger(__name__)
+
+_PRECLEAN_VERIFIER_FILES: tuple[str, ...] = (
+    "reward.txt",
+    "reward.json",
+    "ctrf.json",
+    "test-stdout.txt",
+    "test-stderr.txt",
 )
 
 _PYTEST_SUMMARY_COUNT_RE = re.compile(
@@ -117,6 +134,78 @@ def parse_pytest_stdout_pass_ratio(test_output: str) -> tuple[int, int] | None:
     return None
 
 
+def _validate_binary_value(value: Any, *, source: str) -> float:
+    """Validate that ``value`` is a non-boolean numeric binary verdict (0 or 1)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"TB1 verifier requires numeric binary reward 0 or 1 in {source}, "
+            f"got {value!r} ({type(value).__name__})."
+        )
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric not in (0.0, 1.0):
+        raise ValueError(
+            f"TB1 verifier requires binary reward 0 or 1 in {source}, got {value!r}."
+        )
+    return numeric
+
+
+def validate_raw_tb1_reward_files(
+    reward_json_path: Path,
+    reward_txt_path: Path,
+) -> float | None:
+    """Read and strictly validate the raw TB1 source verdict file before coercion.
+
+    Returns ``0.0`` or ``1.0`` when a raw reward file exists on disk, or ``None``
+    when neither file exists (allowing unit-test mocks of ``super().verify()``
+    while real Harbor runs always write one of the two files).
+    """
+    if reward_json_path.is_file():
+        raw_text = reward_json_path.read_text(encoding="utf-8").strip()
+        if not raw_text:
+            raise RewardFileEmptyError(f"Reward file is empty at {reward_json_path}")
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Invalid JSON in TB1 reward file {reward_json_path}: {exc}"
+            ) from exc
+        if not isinstance(payload, dict) or "reward" not in payload:
+            raise ValueError(
+                f"TB1 reward JSON {reward_json_path} must be a JSON object "
+                f"containing explicit 'reward' key, got {payload!r}."
+            )
+        return _validate_binary_value(payload["reward"], source=str(reward_json_path))
+
+    if reward_txt_path.is_file():
+        raw_text = reward_txt_path.read_text(encoding="utf-8").strip()
+        if not raw_text:
+            raise RewardFileEmptyError(f"Reward file is empty at {reward_txt_path}")
+        try:
+            parsed = float(raw_text)
+        except ValueError as exc:
+            raise ValueError(
+                f"TB1 reward file {reward_txt_path} must contain numeric 0 or 1, "
+                f"got {raw_text!r}."
+            ) from exc
+        return _validate_binary_value(parsed, source=str(reward_txt_path))
+
+    return None
+
+
+def preclean_verifier_dir(verifier_dir: Path) -> None:
+    """Remove stale verifier output files before running ``super().verify()``.
+
+    Guarantees that agent-written or leftover files in shared-mount Docker
+    ``/logs/verifier`` directories cannot hijack Harbor 0.24–0.27 grading.
+    """
+    if not verifier_dir.is_dir():
+        return
+    for name in _PRECLEAN_VERIFIER_FILES:
+        path = verifier_dir / name
+        if path.is_file() or path.is_symlink():
+            path.unlink(missing_ok=True)
+
+
 def compute_pass_ratio_rewards(
     *,
     test_output: str,
@@ -124,8 +213,22 @@ def compute_pass_ratio_rewards(
     parser_name: str = "pytest",
     base_binary_reward: float = 0.0,
     encourage_completion_reward: bool = False,
+    use_pass_ratio_as_reward: bool = False,
 ) -> dict[str, float]:
-    """Compute dense ``pass_ratio`` and binary ``all_passed`` reward dictionary."""
+    """Compute authoritative binary TB1 rewards plus diagnostic test-count telemetry.
+
+    ``all_passed`` and ``binary_reward`` are always authoritative from
+    ``base_binary_reward`` (validated strictly in ``{0.0, 1.0}``). Parsed test
+    counts (``pass_ratio``, ``passed_tests``, ``total_tests``) are strictly
+    diagnostic and can never flip ``binary_reward == 0.0`` into ``all_passed == 1.0``.
+    By default, the generic ``reward`` key equals ``all_passed``; set
+    ``use_pass_ratio_as_reward=True`` to opt into dense ``pass_ratio`` shaping.
+    """
+    binary_reward = _validate_binary_value(
+        base_binary_reward, source="base_binary_reward"
+    )
+    all_passed = 1.0 if binary_reward == 1.0 else 0.0
+
     counts = parse_ctrf_pass_ratio(ctrf_path) if ctrf_path is not None else None
     if counts is None:
         counts = parse_terminal_bench_parser(test_output, parser_name)
@@ -135,50 +238,91 @@ def compute_pass_ratio_rewards(
     if counts is not None:
         passed, total = counts
         pass_ratio = float(passed) / float(total)
-        all_passed = 1.0 if (total > 0 and passed == total) else 0.0
+        parsed_all_passed = total > 0 and passed == total
+        verifier_disagreement = (
+            1.0 if (parsed_all_passed != (all_passed == 1.0)) else 0.0
+        )
     else:
-        passed = 1 if base_binary_reward >= 1.0 else 0
+        passed = 1 if all_passed == 1.0 else 0
         total = 1
-        pass_ratio = 1.0 if base_binary_reward >= 1.0 else 0.0
-        all_passed = pass_ratio
+        pass_ratio = all_passed
+        verifier_disagreement = 0.0
 
-    reward = pass_ratio
-    if encourage_completion_reward and pass_ratio == 1.0:
-        reward += 1.0
+    if use_pass_ratio_as_reward:
+        reward = pass_ratio
+        if encourage_completion_reward and all_passed == 1.0:
+            reward += 1.0
+    else:
+        reward = all_passed
+
+    if verifier_disagreement == 1.0:
+        logger.warning(
+            "TB1PassRatioVerifier diagnostic disagreement: authoritative "
+            "binary_reward=%.1f vs parsed counts %d/%d (pass_ratio=%.4f); "
+            "preserving authoritative all_passed=%.1f.",
+            binary_reward,
+            passed,
+            total,
+            pass_ratio,
+            all_passed,
+        )
 
     return {
         "reward": float(reward),
         "pass_ratio": float(pass_ratio),
         "all_passed": float(all_passed),
-        "binary_reward": float(base_binary_reward),
+        "binary_reward": float(binary_reward),
         "passed_tests": float(passed),
         "total_tests": float(total),
+        "verifier_disagreement": float(verifier_disagreement),
     }
 
 
 class TB1PassRatioVerifier(Verifier):
-    """Harbor Verifier returning dense ``pass_ratio`` matching ``CamelTerminalAgent``."""
+    """Strict TB 1.0 Harbor Verifier with authoritative binary verdict & diagnostic counts."""
 
     def __init__(
         self,
         *args: Any,
         parser_name: str = "pytest",
         encourage_completion_reward: bool = False,
+        use_pass_ratio_as_reward: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._parser_name = parser_name
         self._encourage_completion_reward = encourage_completion_reward
+        self._use_pass_ratio_as_reward = use_pass_ratio_as_reward
 
     async def verify(self) -> VerifierResult:
-        try:
-            base_result = await super().verify()
-            base_rewards = base_result.rewards or {}
-            base_binary = float(base_rewards.get("reward", 0.0))
-        except (RewardFileNotFoundError, RewardFileEmptyError):
-            base_binary = 0.0
+        # Clear any stale/agent-written verifier outputs in shared-mount Docker
+        # setups before Harbor runs the verifier script (protects Harbor 0.24
+        # where Verifier prefers stale reward.json and lacks pre-verify cleanup).
+        await asyncio.to_thread(preclean_verifier_dir, self.trial_paths.verifier_dir)
 
-        def _compute_and_persist_rewards() -> dict[str, float]:
+        # Let RewardFileNotFoundError and RewardFileEmptyError propagate directly
+        # so HarborAgentWorkflow rejects missing/empty verifier verdicts as
+        # HarborSystemError instead of fabricating synthetic 0.0 scores.
+        base_result = await super().verify()
+        base_rewards = base_result.rewards
+        if not isinstance(base_rewards, dict) or "reward" not in base_rewards:
+            raise ValueError(
+                "TB1PassRatioVerifier requires explicit 'reward' key from "
+                f"Harbor Verifier, got {base_rewards!r}."
+            )
+
+        def _validate_and_compute_rewards() -> dict[str, float]:
+            raw_binary = validate_raw_tb1_reward_files(
+                self.trial_paths.reward_json_path,
+                self.trial_paths.reward_txt_path,
+            )
+            if raw_binary is not None:
+                base_binary = raw_binary
+            else:
+                base_binary = _validate_binary_value(
+                    base_rewards["reward"], source="VerifierResult.rewards['reward']"
+                )
+
             test_output = ""
             if self.trial_paths.test_stdout_path.is_file():
                 test_output = self.trial_paths.test_stdout_path.read_text(
@@ -192,11 +336,12 @@ class TB1PassRatioVerifier(Verifier):
                 parser_name=self._parser_name,
                 base_binary_reward=base_binary,
                 encourage_completion_reward=self._encourage_completion_reward,
+                use_pass_ratio_as_reward=self._use_pass_ratio_as_reward,
             )
             self.trial_paths.reward_json_path.write_text(
                 json.dumps(computed, indent=2), encoding="utf-8"
             )
             return computed
 
-        rewards = await asyncio.to_thread(_compute_and_persist_rewards)
+        rewards = await asyncio.to_thread(_validate_and_compute_rewards)
         return VerifierResult(rewards=rewards)

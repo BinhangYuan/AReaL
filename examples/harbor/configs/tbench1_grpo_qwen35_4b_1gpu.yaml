@@ -2,6 +2,7 @@ experiment_name: harbor-tbench1-grpo-qwen35-4b
 trial_name: trial0
 
 seed: 1
+dynamic_bs: false
 enable_offload: false
 total_train_epochs: 20
 total_train_steps: 25
@@ -11,7 +12,9 @@ tokenizer_path: ${actor.path}
 # (all-pass, all-fail, or constant partial reward) so every PPO step trains
 # only on groups with real positive/negative contrast.
 should_accept_fn: examples.harbor.workflow.filter_mixed_reward_group
-should_accept_kwargs: {}
+should_accept_kwargs:
+  min_reward_spread: 1.0e-6
+  max_consecutive_rejections: 64
 
 cluster:
   n_nodes: 1
@@ -69,6 +72,8 @@ harbor:
   reward_key: all_passed
   reward_weights: {}
   agent_timeout_as_zero: true
+  max_consecutive_unusable_groups: 32
+  max_collection_stall_seconds: 1800.0
 
 gconfig:
   # 4 tasks x 8 rollouts = 32 accepted rollouts per update (matches TVCache batch scale

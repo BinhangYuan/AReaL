@@ -169,7 +169,9 @@ class HarborConfig:
         metadata={
             "help": (
                 "Extra static environment variables forwarded to AgentConfig.env. "
-                "Per-session proxy API keys always take precedence."
+                "Conflicting API-key env vars (e.g. OPENAI_API_KEY / ANTHROPIC_API_KEY) "
+                "are rejected for host-side agents; for container-installed agents, "
+                "per-session proxy API keys always take precedence."
             )
         },
     )
@@ -317,9 +319,32 @@ class HarborConfig:
         default=True,
         metadata={
             "help": (
-                "Treat Harbor AgentTimeoutError as a trainable reward-0 model "
-                "failure (when at least one LLM turn occurred) instead of "
-                "rejecting the rollout."
+                "Legacy compatibility toggle for AgentTimeoutError. In graded "
+                "Harbor runs (the default), Harbor still runs the verifier after "
+                "AgentTimeoutError: valid measured scores (including 0.0) are "
+                "preserved, whereas missing/empty/invalid verifier grades are "
+                "always rejected as HarborSystemError before any timeout penalty "
+                "can apply."
+            )
+        },
+    )
+    max_consecutive_unusable_groups: int = field(
+        default=32,
+        metadata={
+            "help": (
+                "Per-worker circuit-breaker limit on consecutive unpruned training "
+                "groups with fewer than 2 usable trajectories (0 disables)."
+            )
+        },
+    )
+    max_collection_stall_seconds: float = field(
+        default=1800.0,
+        metadata={
+            "help": (
+                "Driver-side watchdog deadline in seconds measured strictly during "
+                "training batch collection since the last accepted group (0 disables). "
+                "Protects fixed-batch runs (dynamic_bs=false) against pruned groups, "
+                "RPC hangs, and multi-worker stalls."
             )
         },
     )
@@ -383,6 +408,18 @@ class HarborConfig:
         if self.prebuild_timeout_sec <= 0:
             raise ValueError(
                 f"harbor.prebuild_timeout_sec must be > 0, got {self.prebuild_timeout_sec}."
+            )
+        if self.max_consecutive_unusable_groups < 0:
+            raise ValueError(
+                "harbor.max_consecutive_unusable_groups must be >= 0, "
+                f"got {self.max_consecutive_unusable_groups}."
+            )
+        if not math.isfinite(float(self.max_collection_stall_seconds)) or (
+            self.max_collection_stall_seconds < 0
+        ):
+            raise ValueError(
+                "harbor.max_collection_stall_seconds must be a finite number >= 0, "
+                f"got {self.max_collection_stall_seconds}."
             )
         for key, weight in self.reward_weights.items():
             if not isinstance(weight, (int, float)) or not math.isfinite(float(weight)):

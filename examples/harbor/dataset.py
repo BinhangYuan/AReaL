@@ -44,6 +44,7 @@ def _parse_task_toml(task_dir: Path, *, dataset_name: str) -> dict[str, Any]:
 
     return {
         "task_id": task_name,
+        "source_task_id": task_name,
         "task_dir_name": task_dir.name,
         "task_path": str(task_dir.resolve()),
         "dataset_name": dataset_name,
@@ -206,6 +207,13 @@ def load_manifest_ordered_tasks(
                 )
 
         record = dict(base)
+        # Preserve canonical source identity before a manifest alias overwrites task_id.
+        record["source_task_id"] = str(
+            base.get("source_task_id")
+            or base.get("task_id")
+            or base.get("task_dir_name")
+            or key
+        )
         record["task_id"] = key
         record["manifest_index"] = idx
         if row.get("parser_name"):
@@ -253,25 +261,124 @@ def load_harbor_task_records(
     )
 
 
+def _record_identity_keys(
+    record: dict[str, Any],
+) -> tuple[str | None, set[str]]:
+    """Return ``(resolved_task_path, stable_task_ids)`` for overlap/grouping checks."""
+    raw_path = record.get("task_path")
+    resolved_path: str | None = None
+    if raw_path:
+        resolved_path = str(Path(str(raw_path)).expanduser().resolve())
+
+    stable_ids: set[str] = set()
+    for field_name in ("source_task_id", "task_dir_name", "task_id"):
+        val = record.get(field_name)
+        if val is not None and str(val).strip():
+            stable_ids.add(str(val).strip())
+    return resolved_path, stable_ids
+
+
+def check_train_eval_overlap(
+    train_records: list[dict[str, Any]],
+    eval_records: list[dict[str, Any]],
+) -> None:
+    """Reject train/eval leakage by checking resolved paths and task IDs independently."""
+    if not train_records or not eval_records:
+        return
+
+    train_paths: set[str] = set()
+    train_ids: set[str] = set()
+    for rec in train_records:
+        path_key, id_keys = _record_identity_keys(rec)
+        if path_key is not None:
+            train_paths.add(path_key)
+        train_ids.update(id_keys)
+
+    eval_paths: set[str] = set()
+    eval_ids: set[str] = set()
+    for rec in eval_records:
+        path_key, id_keys = _record_identity_keys(rec)
+        if path_key is not None:
+            eval_paths.add(path_key)
+        eval_ids.update(id_keys)
+
+    overlap_paths = sorted(train_paths & eval_paths)
+    overlap_ids = sorted(train_ids & eval_ids)
+    if overlap_paths or overlap_ids:
+        parts: list[str] = []
+        if overlap_ids:
+            parts.append(f"overlapping task IDs={overlap_ids[:10]}")
+        if overlap_paths:
+            parts.append(f"overlapping task paths={overlap_paths[:10]}")
+        raise ValueError(
+            "Train and evaluation Harbor datasets must be disjoint "
+            f"({'; '.join(parts)})."
+        )
+
+
 def split_task_records(
     records: list[dict[str, Any]],
     *,
     val_split_ratio: float,
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Deterministically split task records into train and validation subsets."""
+    """Deterministically split task records on canonical task-identity boundaries.
+
+    Records sharing either the same resolved ``task_path`` (e.g. manifest aliases
+    pointing to one directory) or any common stable task ID (``source_task_id``,
+    ``task_dir_name``, ``task_id`` — e.g. copies under different roots) are placed
+    on the same side of the split so no task can straddle train and validation.
+    """
     if not records:
         raise ValueError("Cannot split an empty list of Harbor task records.")
     if val_split_ratio <= 0.0 or len(records) < 2:
         return list(records), []
 
-    shuffled = list(records)
-    rng = random.Random(seed)
-    rng.shuffle(shuffled)
+    n = len(records)
+    parent = list(range(n))
 
-    val_count = max(1, int(round(len(shuffled) * val_split_ratio)))
-    val_count = min(val_count, len(shuffled) - 1)
-    return shuffled[val_count:], shuffled[:val_count]
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    seen_path: dict[str, int] = {}
+    seen_id: dict[str, int] = {}
+    for idx, rec in enumerate(records):
+        path_key, id_keys = _record_identity_keys(rec)
+        if path_key is not None:
+            if path_key in seen_path:
+                _union(idx, seen_path[path_key])
+            else:
+                seen_path[path_key] = idx
+        for tid in id_keys:
+            if tid in seen_id:
+                _union(idx, seen_id[tid])
+            else:
+                seen_id[tid] = idx
+
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for idx, rec in enumerate(records):
+        grouped.setdefault(_find(idx), []).append(rec)
+
+    groups = list(grouped.values())
+    if len(groups) < 2:
+        return list(records), []
+
+    rng = random.Random(seed)
+    rng.shuffle(groups)
+
+    val_group_count = max(1, int(round(len(groups) * val_split_ratio)))
+    val_group_count = min(val_group_count, len(groups) - 1)
+    val_records = [rec for grp in groups[:val_group_count] for rec in grp]
+    train_records = [rec for grp in groups[val_group_count:] for rec in grp]
+    return train_records, val_records
 
 
 def normalize_task_records(

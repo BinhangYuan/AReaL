@@ -19,16 +19,18 @@ import dataclasses
 import functools
 import logging as stdlib_logging
 import math
+import os
 import re
 import shutil
 import socket
 import tempfile
+import threading
 import time
 import uuid
 import weakref
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 from urllib.parse import urlparse, urlunparse
 
 from examples.harbor.config import HarborConfig
@@ -66,6 +68,27 @@ MODEL_FAILURE_EXCEPTION_TYPES: frozenset[str] = frozenset(
     }
 )
 
+# Harbor exception type names for which a valid verifier grade (reward_valid=True
+# with non-empty verifier_result.rewards) may be preserved. Every other exception
+# (including unknown/transport exceptions that Harbor 0.27's default error policy
+# may still grade) is treated as an infrastructure/system failure.
+GRADABLE_AGENT_EXCEPTION_TYPES: frozenset[str] = frozenset(
+    {
+        "AgentTimeoutError",
+        "NonZeroAgentExitCodeError",
+    }
+)
+
+# API-key environment variable names disallowed in explicit host-side agent_env
+# (Harbor 0.27 gives explicit agent_env precedence over native llm_kwargs and
+# passes AgentConfig.env into container scoped_exec_env).
+CREDENTIAL_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+    }
+)
+
 # Harbor exception type names classified as infrastructure/system failures that
 # should be rejected (returning None to GroupedRolloutWorkflow) rather than
 # polluting policy-gradient advantages with reward 0.0.
@@ -90,6 +113,15 @@ SYSTEM_FAILURE_EXCEPTION_TYPES: frozenset[str] = frozenset(
         "AgentAuthenticationError",
         "ModelNotFoundError",
         "HealthcheckError",
+        "HarborSandboxTransportError",
+        "InvalidVerifierReward",
+        "MissingVerifierReward",
+        "OSError",
+        "ConnectionError",
+        "BrokenPipeError",
+        "EOFError",
+        "RuntimeError",
+        "TimeoutError",
         # Fallback when verifier rewards are missing: Harbor runs the verifier
         # after NonZeroAgentExitCodeError and run() preserves those rewards
         # whenever present; without verifier rewards a non-zero agent CLI exit
@@ -346,6 +378,23 @@ def validate_harbor_runtime_config(
         harbor_cfg.agent_name,
         harbor_cfg.agent_import_path,
     )
+    if not installed_agent:
+        api_format = resolve_api_format(
+            harbor_cfg.agent_name,
+            harbor_cfg.model_api_format,
+        )
+        key_env_name = resolve_api_key_env_name(api_format)
+        conflicting = sorted(
+            k
+            for k in harbor_cfg.agent_env
+            if k == key_env_name or k in CREDENTIAL_ENV_NAMES
+        )
+        if conflicting:
+            raise ValueError(
+                "Host-side Harbor agents must not set credential env vars in "
+                f"harbor.agent_env ({conflicting}); per-session proxy credentials "
+                "are injected automatically without exposing keys to container shells."
+            )
     env_norm = harbor_cfg.environment_type.strip().lower()
     if (
         installed_agent
@@ -408,17 +457,24 @@ def _build_agent_connection_fields(
     key_env_name: str,
     api_key: str,
     skip_model_parsing: bool,
+    installed_agent: bool = False,
+    credential_ref: str | None = None,
     model_api_format_cls: type[Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
     """Build Harbor version-aware connection fields for ``AgentConfig``.
 
-    Supports both:
-    - Harbor ``main`` (``AgentConfig.base_url`` / ``model_api_format`` /
-      ``model_api_key_name`` / ``skip_model_parsing``).
-    - Harbor ``0.24.x`` (injects per-session base URL and API key through
-      ``AgentConfig.env`` and, when supported by the agent's ``options_model``,
-      through explicit kwargs such as ``api_base`` and ``llm_kwargs["api_key"]``
-      so concurrent inline rollouts never share process-wide ``os.environ``).
+    Credential isolation policy (Findings 8 / C3):
+    - Host-side agents declaring ``credential_ref`` (``CamelHarborAgent``):
+      resolve per-session keys strictly through the in-process ephemeral registry;
+      never inject ``api_key`` into ``AgentConfig.env``, ``model_api_key_name``,
+      or ``llm_kwargs`` (zero container leakage and zero disk persistence).
+    - Host-side agents supporting ``llm_kwargs`` (e.g. ``Terminus2``): omit
+      ``model_api_key_name`` and ``AgentConfig.env[key_env_name]`` so keys never
+      enter container ``docker exec``/``tmux`` shells or resolve ambient host env;
+      supply ``llm_kwargs["api_key"]`` and scrub trial artifacts on exit.
+    - Tier 2 container-installed agents (``installed_agent=True``): inject
+      ``AgentConfig.env[key_env_name]`` (and ``model_api_key_name`` on 0.25+/0.27)
+      so the in-container CLI authenticates to AReaL's proxy.
     """
     agent_config_fields = set(getattr(agent_config_cls, "model_fields", {}).keys())
     options_model = getattr(agent_cls, "options_model", None)
@@ -428,13 +484,55 @@ def _build_agent_connection_fields(
         else set()
     )
 
+    if not installed_agent:
+        conflicting = sorted(
+            k for k in base_env if k == key_env_name or k in CREDENTIAL_ENV_NAMES
+        )
+        if conflicting:
+            raise ValueError(
+                "Host-side Harbor agents must not set credential env vars in "
+                f"agent_env ({conflicting}); per-session proxy credentials take "
+                "precedence and must not enter container exec environments."
+            )
+
+    use_credential_ref = (
+        not installed_agent
+        and "credential_ref" in options_fields
+        and credential_ref is not None
+    )
+    use_host_llm_kwargs = (
+        not installed_agent
+        and not use_credential_ref
+        and "llm_kwargs" in options_fields
+    )
+    inject_env_key = installed_agent or (
+        not use_credential_ref and not use_host_llm_kwargs
+    )
+
     extra_config_fields: dict[str, Any] = {}
-    agent_env = {**base_env, key_env_name: api_key}
+    agent_env = dict(base_env)
+    if inject_env_key:
+        agent_env[key_env_name] = api_key
     agent_kwargs = dict(base_kwargs)
+
+    if use_credential_ref:
+        agent_kwargs["credential_ref"] = credential_ref
+        if isinstance(agent_kwargs.get("llm_kwargs"), Mapping):
+            cleaned_llm_kwargs = {
+                k: v for k, v in agent_kwargs["llm_kwargs"].items() if k != "api_key"
+            }
+            if cleaned_llm_kwargs:
+                agent_kwargs["llm_kwargs"] = cleaned_llm_kwargs
+            else:
+                agent_kwargs.pop("llm_kwargs", None)
+    elif use_host_llm_kwargs:
+        existing_llm_kwargs = dict(agent_kwargs.get("llm_kwargs") or {})
+        existing_llm_kwargs["api_key"] = api_key
+        agent_kwargs["llm_kwargs"] = existing_llm_kwargs
 
     if "base_url" in agent_config_fields:
         extra_config_fields["base_url"] = resolved_base_url
-        if "model_api_key_name" in agent_config_fields:
+        if inject_env_key and "model_api_key_name" in agent_config_fields:
             extra_config_fields["model_api_key_name"] = key_env_name
         if "model_api_format" in agent_config_fields:
             extra_config_fields["model_api_format"] = (
@@ -445,20 +543,16 @@ def _build_agent_connection_fields(
         if "skip_model_parsing" in agent_config_fields:
             extra_config_fields["skip_model_parsing"] = skip_model_parsing
     else:
-        # Harbor 0.24.x compatibility path: deliver endpoint & key via scoped
-        # AgentConfig.env plus explicit agent options where supported.
+        # Harbor 0.24.x compatibility path: deliver endpoint via explicit agent
+        # options (or scoped env when required by the agent).
         if api_format == "anthropic_messages":
             agent_env["ANTHROPIC_BASE_URL"] = resolved_base_url
-        else:
+        elif "api_base" not in options_fields or installed_agent:
             agent_env["OPENAI_BASE_URL"] = resolved_base_url
             agent_env["OPENAI_API_BASE"] = resolved_base_url
 
         if "api_base" in options_fields and "api_base" not in agent_kwargs:
             agent_kwargs["api_base"] = resolved_base_url
-        if "llm_kwargs" in options_fields:
-            existing_llm_kwargs = dict(agent_kwargs.get("llm_kwargs") or {})
-            existing_llm_kwargs["api_key"] = api_key
-            agent_kwargs["llm_kwargs"] = existing_llm_kwargs
         if (
             api_format == "openai_responses"
             and "use_responses_api" in options_fields
@@ -580,10 +674,145 @@ def _record_stats_safe(metrics: Mapping[str, float]) -> None:
         return
 
 
+def _raise_workflow_contract_error(message: str) -> NoReturn:
+    """Raise AReaL's ``WorkflowContractError`` (or ``RuntimeError`` outside AReaL)."""
+    try:
+        from areal.infra.workflow_executor import WorkflowContractError
+    except ImportError as exc:
+        raise RuntimeError(message) from exc
+    raise WorkflowContractError(message)
+
+
+def _make_ok_outcome(score: float) -> Any:
+    """Wrap a verified scalar reward in AReaL's typed ``EpisodeOutcome`` when available.
+
+    Returning ``EpisodeOutcome(status="ok", reward=score)`` ensures
+    ``OpenAIProxyWorkflow`` rejects the slot if ``proxy_client.system_error``
+    becomes ``True`` at session close, while preserving clean measured zeros.
+    """
+    try:
+        from areal.api.env_api import EpisodeOutcome
+
+        return EpisodeOutcome(status="ok", reward=float(score))
+    except ImportError:
+        return float(score)
+
+
+def _collect_trial_error_signals(
+    result: Any,
+) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """Collect all trial/step exceptions and agent infrastructure error codes.
+
+    Returns
+    -------
+    tuple[list[tuple[str, str, str]], list[str]]
+        ``(exceptions, infra_error_codes)`` where each exception entry is
+        ``(source, exception_type, exception_message)``.
+    """
+    exceptions: list[tuple[str, str, str]] = []
+    infra_codes: list[str] = []
+
+    def _add_exc(source: str, exc_info: Any) -> None:
+        if exc_info is None:
+            return
+        exc_type = str(getattr(exc_info, "exception_type", "UnknownError"))
+        exc_msg = str(getattr(exc_info, "exception_message", ""))
+        exceptions.append((source, exc_type, exc_msg))
+
+    def _add_agent_meta(agent_result: Any) -> None:
+        if agent_result is None:
+            return
+        meta = getattr(agent_result, "metadata", None)
+        if not isinstance(meta, Mapping):
+            return
+        code = meta.get("harbor_infra_error_code")
+        if code:
+            infra_codes.append(str(code))
+
+    _add_exc("trial", getattr(result, "exception_info", None))
+    _add_agent_meta(getattr(result, "agent_result", None))
+
+    step_results = getattr(result, "step_results", None) or []
+    for idx, step in enumerate(step_results):
+        step_name = getattr(step, "step_name", None) or str(idx)
+        _add_exc(f"step:{step_name}", getattr(step, "exception_info", None))
+        _add_agent_meta(getattr(step, "agent_result", None))
+
+    return exceptions, infra_codes
+
+
+def _scrub_trial_artifacts(
+    trial_dir: Path,
+    secrets: set[str],
+) -> list[str]:
+    """Redact exact secret strings from retained trial files without following symlinks.
+
+    Returns a list of file paths where redaction failed (and logs an error for
+    each) so callers and tests can observe incomplete cleanup explicitly.
+    """
+    secret_bytes = [
+        s.encode("utf-8") for s in sorted(secrets, key=len, reverse=True) if s
+    ]
+    if not secret_bytes or not trial_dir.exists() or trial_dir.is_symlink():
+        return []
+
+    failed_paths: list[str] = []
+    root_resolved = trial_dir.resolve()
+
+    for dirpath, dirnames, filenames in os.walk(trial_dir, followlinks=False):
+        current_dir = Path(dirpath)
+        # Never descend into symlinked directories.
+        dirnames[:] = [d for d in dirnames if not (current_dir / d).is_symlink()]
+        for filename in filenames:
+            file_path = current_dir / filename
+            if file_path.is_symlink():
+                continue
+            try:
+                resolved = file_path.resolve()
+                resolved.relative_to(root_resolved)
+            except (OSError, ValueError):
+                continue
+            try:
+                raw = file_path.read_bytes()
+                updated = raw
+                for token in secret_bytes:
+                    if token in updated:
+                        updated = updated.replace(token, b"[REDACTED]")
+                if updated != raw:
+                    file_path.write_bytes(updated)
+            except OSError as exc:
+                failed_paths.append(str(file_path))
+                logger.error(
+                    "Failed to scrub session secret from trial artifact %s: %s",
+                    file_path,
+                    exc,
+                )
+
+    return failed_paths
+
+
+_FILTER_STATE_LOCK = threading.Lock()
+_MIXED_FILTER_STATES: dict[tuple[str, int], dict[str, Any]] = {}
+
+
+def reset_mixed_reward_filter_state(run_key: str | None = None) -> None:
+    """Reset per-(run_key, pid) dynamic filter counters (primarily for tests)."""
+    pid = os.getpid()
+    with _FILTER_STATE_LOCK:
+        if run_key is None:
+            for key in [k for k in _MIXED_FILTER_STATES if k[1] == pid]:
+                _MIXED_FILTER_STATES.pop(key, None)
+        else:
+            _MIXED_FILTER_STATES.pop((str(run_key), pid), None)
+
+
 def filter_mixed_reward_group(
     sample: Mapping[str, Any],
     *,
     min_reward_spread: float = 1e-6,
+    max_consecutive_rejections: int = 64,
+    max_stall_seconds: float | None = None,
+    run_key: str = "default",
 ) -> bool:
     """Dynamic rollout filter keeping only groups with mixed reward outcomes.
 
@@ -591,6 +820,11 @@ def filter_mixed_reward_group(
     group achieved the same reward (all-fail, all-pass, or constant partial score),
     which would otherwise yield exact zero advantage under Dr. GRPO group
     mean-centering. Compatible with AReaL's ``should_accept_fn`` hook.
+
+    Maintains per-``(run_key, pid)`` consecutive rejection counts and raises
+    ``WorkflowContractError`` (halting ``BatchTaskDispatcher`` cleanly even under
+    ``dynamic_bs: false``) if ``max_consecutive_rejections`` or
+    ``max_stall_seconds`` is exceeded without an accepted mixed group.
     """
     raw_rewards = sample.get("original_rewards")
     if raw_rewards is None:
@@ -629,6 +863,77 @@ def filter_mixed_reward_group(
     except Exception:
         pass
 
+    state_key = (str(run_key), os.getpid())
+    now = time.monotonic()
+    abort_msg: str | None = None
+    warn_msg: str | None = None
+    with _FILTER_STATE_LOCK:
+        state = _MIXED_FILTER_STATES.setdefault(
+            state_key,
+            {
+                "attempted": 0,
+                "accepted": 0,
+                "consecutive_rejections": 0,
+                "all_fail_rejections": 0,
+                "all_pass_rejections": 0,
+                "other_constant_rejections": 0,
+                "stall_started_at": None,
+            },
+        )
+        state["attempted"] += 1
+        if accept:
+            state["accepted"] += 1
+            state["consecutive_rejections"] = 0
+            state["stall_started_at"] = None
+        else:
+            state["consecutive_rejections"] += 1
+            if all_fail:
+                state["all_fail_rejections"] += 1
+            elif all_pass:
+                state["all_pass_rejections"] += 1
+            else:
+                state["other_constant_rejections"] += 1
+            if state["stall_started_at"] is None:
+                state["stall_started_at"] = now
+            elapsed = now - float(state["stall_started_at"])
+            streak = int(state["consecutive_rejections"])
+            summary = (
+                f"run_key={run_key!r} pid={state_key[1]} "
+                f"streak={streak} attempted={state['attempted']} "
+                f"accepted={state['accepted']} "
+                f"all_fail={state['all_fail_rejections']} "
+                f"all_pass={state['all_pass_rejections']} "
+                f"other_constant={state['other_constant_rejections']} "
+                f"elapsed={elapsed:.1f}s"
+            )
+            if max_consecutive_rejections > 0 and streak >= int(
+                max_consecutive_rejections
+            ):
+                abort_msg = (
+                    "filter_mixed_reward_group aborted after reaching "
+                    f"max_consecutive_rejections={max_consecutive_rejections} "
+                    f"({summary})."
+                )
+            elif (
+                max_stall_seconds is not None
+                and float(max_stall_seconds) > 0
+                and elapsed >= float(max_stall_seconds)
+            ):
+                abort_msg = (
+                    "filter_mixed_reward_group aborted after reaching "
+                    f"max_stall_seconds={max_stall_seconds} ({summary})."
+                )
+            elif streak % 16 == 0:
+                warn_msg = (
+                    f"filter_mixed_reward_group still waiting for a mixed group "
+                    f"({summary})."
+                )
+
+    if warn_msg is not None:
+        logger.warning("%s", warn_msg)
+    if abort_msg is not None:
+        _raise_workflow_contract_error(abort_msg)
+
     return accept
 
 
@@ -654,6 +959,11 @@ class HarborAgentWorkflow:
         self.gen_args = dict(gen_args or {})
         self.trials_root = trials_root or self.harbor_config.trials_root
         self._agent_meta_cache: tuple[bool, type[Any] | None] | None = None
+        self._group_state_lock = threading.Lock()
+        self._group_state_pid = os.getpid()
+        self._consecutive_unusable_groups = 0
+        self._total_unusable_groups = 0
+        self._total_observed_groups = 0
 
     def _get_semaphore(self) -> asyncio.Semaphore:
         """Return a loop-wide semaphore enforcing ``max_concurrent_trials`` across groups."""
@@ -698,6 +1008,7 @@ class HarborAgentWorkflow:
         api_key: str,
         session_id: str | None = None,
         parser_name: str | None = None,
+        credential_ref: str | None = None,
     ) -> Any:
         """Build an isolated Harbor ``TrialConfig`` wired to AReaL's proxy session."""
         from harbor.models.environment_type import EnvironmentType
@@ -734,6 +1045,24 @@ class HarborAgentWorkflow:
             agent_name=self.harbor_config.agent_name,
             task_id=task_id,
         )
+        options_model = getattr(agent_cls, "options_model", None)
+        options_fields = (
+            set(options_model.model_fields.keys())
+            if options_model is not None and hasattr(options_model, "model_fields")
+            else set()
+        )
+        effective_credential_ref = credential_ref
+        if (
+            effective_credential_ref is None
+            and not installed_agent
+            and "credential_ref" in options_fields
+        ):
+            from examples.harbor.camel_harbor_agent import (
+                register_ephemeral_credential,
+            )
+
+            effective_credential_ref = register_ephemeral_credential(api_key)
+
         connection_fields, agent_env, agent_kwargs = _build_agent_connection_fields(
             agent_config_cls=AgentConfig,
             agent_cls=agent_cls,
@@ -744,6 +1073,8 @@ class HarborAgentWorkflow:
             key_env_name=key_env_name,
             api_key=api_key,
             skip_model_parsing=self.harbor_config.skip_model_parsing,
+            installed_agent=installed_agent,
+            credential_ref=effective_credential_ref,
             model_api_format_cls=_load_model_api_format_enum(),
         )
 
@@ -825,11 +1156,21 @@ class HarborAgentWorkflow:
             except Exception as exc:
                 logger.warning("Failed to stop Harbor agent_environment: %s", exc)
 
-    def _maybe_cleanup_trial_dir(self, trial_dir: Path, *, failed: bool) -> None:
+    def _maybe_cleanup_trial_dir(
+        self,
+        trial_dir: Path,
+        *,
+        failed: bool,
+        secrets_to_scrub: set[str] | None = None,
+    ) -> list[str]:
         retention = self.harbor_config.keep_trial_artifacts
         should_delete = retention == "none" or (retention == "failed" and not failed)
         if should_delete:
             shutil.rmtree(trial_dir, ignore_errors=True)
+            return []
+        if secrets_to_scrub:
+            return _scrub_trial_artifacts(trial_dir, secrets_to_scrub)
+        return []
 
     @staticmethod
     def _extract_timing_metrics(result: Any) -> dict[str, float]:
@@ -855,8 +1196,8 @@ class HarborAgentWorkflow:
         self,
         data: dict[str, Any],
         **extra_kwargs: Any,
-    ) -> float:
-        """Execute a single Harbor trial against AReaL's proxy and return its reward."""
+    ) -> Any:
+        """Execute a single graded Harbor trial and return a typed outcome (or float)."""
         from harbor.trial.trial import Trial
 
         base_url: str | None = extra_kwargs.get("base_url")
@@ -888,6 +1229,24 @@ class HarborAgentWorkflow:
         )
         trial: Any = None
         failed = False
+        credential_ref: str | None = None
+        release_credential_fn: Any = None
+
+        installed_agent, agent_cls = self._get_agent_meta()
+        options_model = getattr(agent_cls, "options_model", None)
+        options_fields = (
+            set(options_model.model_fields.keys())
+            if options_model is not None and hasattr(options_model, "model_fields")
+            else set()
+        )
+        if not installed_agent and "credential_ref" in options_fields:
+            from examples.harbor.camel_harbor_agent import (
+                register_ephemeral_credential,
+                release_ephemeral_credential,
+            )
+
+            credential_ref = register_ephemeral_credential(api_key)
+            release_credential_fn = release_ephemeral_credential
 
         try:
             trial_config = self.build_trial_config(
@@ -898,6 +1257,7 @@ class HarborAgentWorkflow:
                 api_key=api_key,
                 session_id=session_id,
                 parser_name=data.get("parser_name"),
+                credential_ref=credential_ref,
             )
             metadata["harbor_trial_name"] = trial_config.trial_name
 
@@ -921,10 +1281,6 @@ class HarborAgentWorkflow:
                             "harbor/error/TrialWallClockTimeout": 1.0,
                         }
                     )
-                    # Wall-clock timeout spans sandbox build, setup, agent, and
-                    # verifier execution; reject as a system failure rather than
-                    # penalizing the policy with reward 0.0 (Harbor's own
-                    # AgentTimeoutError still honors agent_timeout_as_zero).
                     raise HarborSystemError(
                         f"Harbor trial {trial_config.trial_name} exceeded wall-clock "
                         f"timeout ({self.harbor_config.trial_timeout_sec}s).",
@@ -934,20 +1290,68 @@ class HarborAgentWorkflow:
             episode_metrics = self._extract_timing_metrics(result)
             episode_metrics["harbor/semaphore_wait_sec"] = sem_wait_sec
 
-            exc_info = getattr(result, "exception_info", None)
+            collected_exceptions, infra_error_codes = _collect_trial_error_signals(
+                result
+            )
             exc_type: str | None = None
             exc_msg = ""
-            if exc_info is not None:
-                exc_type = str(getattr(exc_info, "exception_type", "UnknownError"))
-                exc_msg = str(getattr(exc_info, "exception_message", ""))
+            if collected_exceptions:
+                exc_type = collected_exceptions[0][1]
+                exc_msg = collected_exceptions[0][2]
                 metadata["harbor_exception_type"] = exc_type
-                episode_metrics[f"harbor/error/{exc_type}"] = 1.0
+                metadata["harbor_exception_types"] = [
+                    et for _, et, _ in collected_exceptions
+                ]
+                if any(src.startswith("step:") for src, _, _ in collected_exceptions):
+                    metadata["harbor_step_exception"] = True
+                for _, et, _ in collected_exceptions:
+                    episode_metrics[f"harbor/error/{et}"] = 1.0
+            if infra_error_codes:
+                metadata["harbor_infra_error_codes"] = list(infra_error_codes)
+                for code in infra_error_codes:
+                    episode_metrics[f"harbor/infra_error/{code}"] = 1.0
+
+            reward_valid = getattr(result, "reward_valid", None)
+            if reward_valid is not None:
+                metadata["harbor_reward_valid"] = bool(reward_valid)
             _EPISODE_METRICS.set(episode_metrics)
 
-            # Check verifier rewards before exception_info: Harbor's single_step.py
-            # catches AgentTimeoutError / NonZeroAgentExitCodeError, records
-            # exception_info, and still runs the verifier. Preserve valid verifier
-            # rewards whenever present and extractable.
+            # Tier 1: Infrastructure/system errors and explicit reward_valid=False
+            # unconditionally take precedence over populated verifier rewards and
+            # over model penalties (protecting against Harbor 0.27's permissive
+            # default policy for unknown exceptions and against step-level errors).
+            known_non_infra = (
+                GRADABLE_AGENT_EXCEPTION_TYPES | MODEL_FAILURE_EXCEPTION_TYPES
+            )
+            infra_exceptions = [
+                (src, et, msg)
+                for src, et, msg in collected_exceptions
+                if et not in known_non_infra
+            ]
+            if infra_error_codes or reward_valid is False or infra_exceptions:
+                failed = True
+                if infra_exceptions:
+                    primary_src, primary_type, primary_msg = infra_exceptions[0]
+                    detail = (
+                        f"({primary_src}: {primary_type}): {primary_msg}"
+                        if primary_msg
+                        else f"({primary_src}: {primary_type})"
+                    )
+                elif infra_error_codes:
+                    primary_type = infra_error_codes[0]
+                    detail = f"(infra_error: {primary_type})"
+                else:
+                    primary_type = exc_type or "InvalidVerifierReward"
+                    detail = f"(reward_valid=False, exc={primary_type}): {exc_msg}"
+                metadata["harbor_exception_type"] = primary_type
+                raise HarborSystemError(
+                    f"Harbor trial {trial_config.trial_name} infrastructure/invalid "
+                    f"grade failure {detail}",
+                    exception_type=primary_type,
+                )
+
+            # Tier 2: Valid measured verifier grade (preserves genuinely measured
+            # 0.0 scores and valid graded AgentTimeoutError / NonZeroAgentExitCodeError).
             verifier_result = getattr(result, "verifier_result", None)
             rewards = (
                 getattr(verifier_result, "rewards", None)
@@ -960,10 +1364,10 @@ class HarborAgentWorkflow:
                     reward_key=self.harbor_config.reward_key,
                     reward_weights=self.harbor_config.reward_weights or None,
                 )
-                if exc_info is not None:
+                if collected_exceptions:
                     failed = True
                     logger.info(
-                        "Harbor trial %s recorded %s but verifier produced rewards; "
+                        "Harbor trial %s recorded %s but verifier produced valid rewards; "
                         "preserving verifier score %.4f.",
                         trial_config.trial_name,
                         exc_type,
@@ -976,32 +1380,33 @@ class HarborAgentWorkflow:
                     episode_metrics[f"harbor/reward/{key}"] = float(val)
                 episode_metrics["harbor/reward_final"] = float(score)
                 _EPISODE_METRICS.set(episode_metrics)
-                return score
+                return _make_ok_outcome(score)
 
-            # No verifier rewards: fall back to Harbor's exception classification.
-            if exc_info is not None:
-                failed = True
-                assert exc_type is not None
-                category = _classify_harbor_exception_type(
-                    exc_type,
-                    agent_timeout_as_zero=self.harbor_config.agent_timeout_as_zero,
-                )
-                if category == "model_failure":
-                    raise HarborModelFailureError(
-                        f"Harbor trial {trial_config.trial_name} model failure "
-                        f"({exc_type}): {exc_msg}",
-                        exception_type=exc_type,
-                    )
-                raise HarborSystemError(
-                    f"Harbor trial {trial_config.trial_name} system failure "
+            # Tier 3: Missing or empty verifier grade on a graded Harbor trial.
+            # Reject as HarborSystemError before any timeout penalty can apply:
+            # Harbor keeps the first exception (e.g. AgentTimeoutError) even when
+            # subsequent verification fails and produces no reward. Only pure
+            # model-limit exceptions where Harbor skipped verification entirely
+            # (verifier timing absent and reward_valid absent) map to
+            # HarborModelFailureError.
+            failed = True
+            verifier_started = getattr(result, "verifier", None) is not None
+            if (
+                exc_type in MODEL_FAILURE_EXCEPTION_TYPES
+                and not verifier_started
+                and reward_valid is None
+            ):
+                raise HarborModelFailureError(
+                    f"Harbor trial {trial_config.trial_name} model failure "
                     f"({exc_type}): {exc_msg}",
                     exception_type=exc_type,
                 )
-
-            return extract_reward(
-                rewards,
-                reward_key=self.harbor_config.reward_key,
-                reward_weights=self.harbor_config.reward_weights or None,
+            missing_type = exc_type or "MissingVerifierReward"
+            metadata["harbor_exception_type"] = missing_type
+            raise HarborSystemError(
+                f"Harbor trial {trial_config.trial_name} produced no verifier "
+                f"rewards (first_exception={missing_type}): {exc_msg}",
+                exception_type=missing_type,
             )
 
         except asyncio.CancelledError:
@@ -1012,9 +1417,17 @@ class HarborAgentWorkflow:
             failed = True
             raise
         finally:
-            await asyncio.to_thread(
-                self._maybe_cleanup_trial_dir, trial_root, failed=failed
+            if release_credential_fn is not None and credential_ref is not None:
+                release_credential_fn(credential_ref)
+            secrets_to_scrub = {api_key} if api_key else None
+            scrub_failures = await asyncio.to_thread(
+                self._maybe_cleanup_trial_dir,
+                trial_root,
+                failed=failed,
+                secrets_to_scrub=secrets_to_scrub,
             )
+            if scrub_failures:
+                metadata["harbor_secret_scrub_failures"] = scrub_failures
 
     # -------------------------------------------------------------------------
     # Optional hooks invoked by AReaL's OpenAIProxyWorkflow
@@ -1052,6 +1465,77 @@ class HarborAgentWorkflow:
     def get_episode_metadata(self) -> dict[str, Any]:
         """Return bounded JSON-serializable audit metadata for the current episode."""
         return dict(_EPISODE_METADATA.get() or {})
+
+    def record_group_metrics(
+        self,
+        data: dict[str, Any],
+        rewards: list[float | None],
+        group_size: int,
+    ) -> None:
+        """Track unpruned group usability and abort on consecutive unusable streaks.
+
+        ``GroupedRolloutWorkflow`` invokes this hook even when 0 or 1 samples
+        survive (before ``WorkflowExecutor`` would ever reach ``should_accept_fn``).
+        """
+        is_eval = False
+        try:
+            from areal.infra import workflow_context
+
+            is_eval = bool(workflow_context.get().is_eval)
+        except Exception:
+            is_eval = False
+        if is_eval:
+            return
+
+        limit = int(self.harbor_config.max_consecutive_unusable_groups)
+        usable = sum(1 for r in rewards if r is not None)
+        min_required = 2 if int(group_size) >= 2 else 1
+        is_usable = usable >= min_required
+
+        _record_stats_safe(
+            {
+                "harbor/group_usable_slots": float(usable),
+                "harbor/group_unusable": float(not is_usable),
+            }
+        )
+
+        abort_msg: str | None = None
+        warn_msg: str | None = None
+        pid = os.getpid()
+        with self._group_state_lock:
+            if self._group_state_pid != pid:
+                self._group_state_pid = pid
+                self._consecutive_unusable_groups = 0
+                self._total_unusable_groups = 0
+                self._total_observed_groups = 0
+            self._total_observed_groups += 1
+            if is_usable:
+                self._consecutive_unusable_groups = 0
+            else:
+                self._consecutive_unusable_groups += 1
+                self._total_unusable_groups += 1
+                streak = self._consecutive_unusable_groups
+                summary = (
+                    f"pid={pid} streak={streak} "
+                    f"total_unusable={self._total_unusable_groups}/"
+                    f"{self._total_observed_groups} "
+                    f"last_usable={usable}/{group_size}"
+                )
+                if limit > 0 and streak >= limit:
+                    abort_msg = (
+                        "HarborAgentWorkflow aborted after reaching "
+                        f"max_consecutive_unusable_groups={limit} ({summary})."
+                    )
+                elif streak % 8 == 0:
+                    warn_msg = (
+                        "HarborAgentWorkflow observed consecutive unusable "
+                        f"groups ({summary})."
+                    )
+
+        if warn_msg is not None:
+            logger.warning("%s", warn_msg)
+        if abort_msg is not None:
+            _raise_workflow_contract_error(abort_msg)
 
     def record_episode_metrics(
         self,
