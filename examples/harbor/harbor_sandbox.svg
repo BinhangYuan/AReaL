@@ -1,0 +1,472 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="644" viewBox="0 0 1040 644"
+     role="img" aria-labelledby="title description">
+  <title id="title">Harbor sandbox execution in AReaL</title>
+  <desc id="description">Each trial starts a Docker sandbox. The host agent exchanges
+    messages and tool calls with SGLang through the proxy, runs commands in the
+    sandbox, and uses their output on the next turn. The task tests grade the
+    resulting files. Mixed groups train the policy, which updates SGLang.</desc>
+  <defs>
+    <pattern id="dots" width="17" height="17" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r=".8" fill="#dce5f6"/>
+    </pattern>
+    <filter id="blur" x="-30%" y="-100%" width="160%" height="300%">
+      <feGaussianBlur stdDeviation="5"/>
+    </filter>
+    <linearGradient id="gold">
+      <stop stop-color="#ffc951"/><stop offset=".24" stop-color="#ffd978"/>
+      <stop offset=".7" stop-color="#f6ad2d"/><stop offset="1" stop-color="#e4971a"/>
+    </linearGradient>
+    <marker id="end-data" viewBox="0 0 12 12" markerWidth="12" markerHeight="12" refX="11" refY="6" markerUnits="userSpaceOnUse" orient="auto">
+      <path fill="#788da9" d="M0 0 12 6 0 12 3 6Z"/>
+    </marker>
+    <marker id="end-control" viewBox="0 0 12 12" markerWidth="12" markerHeight="12" refX="11" refY="6" markerUnits="userSpaceOnUse" orient="auto">
+      <path fill="#6187df" d="M0 0 12 6 0 12 3 6Z"/>
+    </marker>
+    <marker id="end-tool" viewBox="0 0 12 12" markerWidth="12" markerHeight="12" refX="11" refY="6" markerUnits="userSpaceOnUse" orient="auto">
+      <path fill="#008b80" d="M0 0 12 6 0 12 3 6Z"/>
+    </marker>
+    <marker id="end-sync" viewBox="0 0 12 12" markerWidth="12" markerHeight="12" refX="11" refY="6" markerUnits="userSpaceOnUse" orient="auto">
+      <path fill="#875ade" d="M0 0 12 6 0 12 3 6Z"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; fill: #263c5f }
+      .line { fill: none; stroke-width: 2.2; stroke-linecap: round }
+      path.data { stroke: #788da9 }
+      path.control { stroke: #6187df; stroke-dasharray: 5 6 }
+      path.sync { stroke: #875ade; stroke-dasharray: 7 6 }
+      path.tool { stroke: #008b80; stroke-width: 2.8 }
+      #legend text { font-size: 16px; fill: #526584 }
+      #flows text { font-size: 17px; font-weight: 600; fill: #526584 }
+      #flows text.tool { fill: #007b72 }
+      #flows text.sync { fill: #7243ce }
+      #flows text.control { fill: #4064b4 }
+      #components text { font-size: 19px; font-weight: 600 }
+      #shell text { fill: #007b72 }
+    </style>
+  </defs>
+  <rect x="1" y="1" width="1038" height="642" rx="18" fill="#f8faff" stroke="#d6e1f5" stroke-width="2"/>
+  <rect x="2" y="2" width="1036" height="640" rx="17" fill="url(#dots)"/>
+  <text x="27" y="41" font-size="23" font-weight="700">Harbor sandbox execution</text>
+  <g id="legend">
+    <path class="line data" d="M544 33h28"/><text x="581" y="38">Data flow</text>
+    <path class="line control" d="M699 33h28"/><text x="736" y="38">Control</text>
+    <path class="line sync" d="M845 33h28"/><text x="882" y="38">Weight sync</text>
+  </g>
+  <rect x="761" y="63" width="254" height="559" rx="18" fill="#e5f0ff" fill-opacity=".66" stroke="#a1c1f4" stroke-width="1.6"/>
+  <rect x="782" y="259" width="212" height="151" rx="15" fill="#edf9f6" stroke="#008b80" stroke-width="2"/>
+  <circle cx="977" cy="276" r="8" fill="#ccebe6"/><circle cx="977" cy="276" r="4.5" fill="#008b80"/>
+  <g id="flows" text-anchor="middle">
+    <path class="line data" d="M214 129H422" marker-end="url(#end-data)"/>
+    <text class="data" x="318" y="112">Task path</text>
+    <path class="line control" d="M578 129H808" marker-end="url(#end-control)"/>
+    <text class="control" x="676" y="112">Start container</text>
+    <path class="line control" d="M500 216V265" marker-end="url(#end-control)"/>
+    <text class="control" x="556" y="246">Run agent</text>
+    <path class="line data" d="M423 307H212" marker-end="url(#end-data)"/>
+    <text class="data" x="317" y="290">Messages</text>
+    <path class="line data" d="M212 352H423" marker-end="url(#end-data)"/>
+    <text class="data" x="317" y="379">Tool calls</text>
+    <path class="line tool" d="M579 307H776" marker-end="url(#end-tool)"/>
+    <text class="tool" x="668" y="290">environment.exec()</text>
+    <path class="line tool" d="M776 352H579" marker-end="url(#end-tool)"/>
+    <text class="tool" x="668" y="379">Tool output</text>
+    <path class="line control" d="M888 416V471" marker-end="url(#end-control)"/>
+    <text class="control" x="947" y="450">Run tests</text>
+    <path class="line data" d="M806 535H579" marker-end="url(#end-data)"/>
+    <text class="data" x="676" y="518">Task reward</text>
+    <path class="line data" d="M422 535H212" marker-end="url(#end-data)"/>
+    <text class="data" x="317" y="518">Mixed groups</text>
+    <path class="line sync" d="M135 471V416" marker-end="url(#end-sync)"/>
+    <text class="sync" x="197" y="450">Weights</text>
+  </g>
+  <g id="components" text-anchor="middle">
+    <g id="dataset" transform="translate(135 129)">
+      <ellipse cy="35" rx="45" ry="9" fill="#274d86" opacity=".12" filter="url(#blur)"/>
+      <g transform="scale(0.89)">
+        <g transform="translate(0 19)" stroke-linejoin="round">
+          <path d="M-55 0 0 -27 55 0v6L0 33 -55 6Z" fill="#edb84b"/>
+          <path d="M-55 0 0 27V33L-55 6Z" fill="#ffde93"/>
+          <path d="M-55 0 0 -27 55 0 0 27Z" fill="#fff4cf"/>
+        </g>
+        <g transform="translate(0 6)">
+          <path fill="url(#gold)" d="M-38 0v14a38 17 0 0 0 76 0V0Z"/>
+          <ellipse cy="0" rx="38" ry="17" fill="#ffe5a2" stroke="#fffae8" stroke-width="1.6"/>
+          <path d="M-31 12q.5 2 5 3" fill="none" stroke="#fff9e0" stroke-width="3" stroke-linecap="round"/>
+          <circle r="2" cx="25" cy="18" fill="#915003"/>
+        </g>
+        <g transform="translate(0 -13)">
+          <path fill="url(#gold)" d="M-38 0v14a38 17 0 0 0 76 0V0Z"/>
+          <ellipse cy="0" rx="38" ry="17" fill="#ffe5a2" stroke="#fffae8" stroke-width="1.6"/>
+          <path d="M-31 12q.5 2 5 3" fill="none" stroke="#fff9e0" stroke-width="3" stroke-linecap="round"/>
+          <circle r="2" cx="25" cy="18" fill="#915003"/>
+        </g>
+        <g transform="translate(0 -32)">
+          <path fill="url(#gold)" d="M-38 0v14a38 17 0 0 0 76 0V0Z"/>
+          <ellipse cy="0" rx="38" ry="17" fill="#ffe5a2" stroke="#fffae8" stroke-width="1.6"/>
+          <path d="M-31 12q.5 2 5 3" fill="none" stroke="#fff9e0" stroke-width="3" stroke-linecap="round"/>
+          <circle r="2" cx="25" cy="18" fill="#915003"/>
+        </g>
+        <ellipse cy="-32" rx="32" ry="13" fill="#ffcd62"/>
+        <ellipse cy="-31" rx="31" ry="12" fill="#ffde88"/>
+        <path d="M-27-32q9-11 43-7" stroke="#ffefc5" stroke-width="2.5" stroke-linecap="round" fill="none"/>
+      </g>
+      <text y="73">Task dataset</text>
+    </g>
+    <g id="trial" transform="translate(500 129)">
+      <ellipse cy="35" rx="45" ry="9" fill="#274d86" opacity=".12" filter="url(#blur)"/>
+      <g transform="scale(0.92)">
+        <g transform="translate(0 13)" stroke-linejoin="round">
+          <path d="M-55 0 0 -27 55 0v9L0 36 -55 9Z" fill="#4a72da"/>
+          <path d="M-55 0 0 27V36L-55 9Z" fill="#81a8fa"/>
+          <path d="M-55 0 0 -27 55 0 0 27Z" fill="#c9dcff"/>
+        </g>
+        <g transform="translate(0 7)" stroke-linejoin="round">
+          <path d="M-48 0 0 -24 48 0v6L0 30 -48 6Z" fill="#2446ae"/>
+          <path d="M-48 0 0 24V30L-48 6Z" fill="#547ee9"/>
+          <path d="M-48 0 0 -24 48 0 0 24Z" fill="#97b7ff"/>
+        </g>
+        <g transform="translate(0 0)" stroke-linejoin="round">
+          <path d="M-55 0 0 -27 55 0v8L0 35 -55 8Z" fill="#4a71d4"/>
+          <path d="M-55 0 0 27V35L-55 8Z" fill="#8bafff"/>
+          <path d="M-55 0 0 -27 55 0 0 27Z" fill="#d5e5ff"/>
+        </g>
+        <g transform="translate(0 -11)" stroke-linejoin="round">
+          <path d="M-47 0 0 -23.5 47 0v12L0 35.5 -47 12Z" fill="#153dbc"/>
+          <path d="M-47 0 0 23.5V35.5L-47 12Z" fill="#3460ed"/>
+          <path d="M-47 0 0 -23.5 47 0 0 23.5Z" fill="#698fff"/>
+        </g>
+        <g transform="translate(0 -23)" stroke-linejoin="round">
+          <path d="M-47 0 0 -23.5 47 0v12L0 35.5 -47 12Z" fill="#204acb"/>
+          <path d="M-47 0 0 23.5V35.5L-47 12Z" fill="#3e70fc"/>
+          <path d="M-47 0 0 -23.5 47 0 0 23.5Z" fill="#7098ff"/>
+        </g>
+        <path fill="#d4e2ff" d="m-37-1 17 8v3l-17-8z"/>
+        <path d="m-14 11 5 2v3l-5-2z" fill="white"/>
+        <g transform="translate(0 -23) scale(1 .53) rotate(45)" fill="#fff" stroke="white" stroke-width="3.5">
+          <path fill="none" d="M-12-12h24v24h-24V-12M-12 12 12-12"/>
+          <rect x="-17" y="-17" width="10" height="10" rx="2"/>
+          <rect x="7" y="-17" width="10" height="10" rx="2"/>
+          <rect x="-17" y="7" width="10" height="10" rx="2"/>
+          <rect x="7" y="7" width="10" height="10" rx="2"/>
+        </g>
+        <path stroke="#b4ceff" stroke-width="1.6" d="m21 7v5"/>
+        <path stroke="#b4ceff" stroke-width="1.6" d="m26 4.5v5"/>
+        <path stroke="#b4ceff" stroke-width="1.6" d="m31 2v5"/>
+        <path stroke="#b4ceff" stroke-width="1.6" d="m36 -0.5v5"/>
+      </g>
+      <text y="73">Harbor trial</text>
+    </g>
+    <g id="container" transform="translate(888 129)">
+      <ellipse cy="35" rx="45" ry="9" fill="#274d86" opacity=".12" filter="url(#blur)"/>
+      <g transform="scale(0.95)">
+        <path fill="#578deb" d="M-60 15 0-15 60 15v8L0 53l-60-30Z"/>
+        <path fill="#8fbaff" d="M-60 15 0 45v8L-60 23Z"/>
+        <path fill="#d5e8ff" d="M-60 15 0-15 60 15 0 45Z"/>
+        <path fill="#2860ca" d="m-50-17 36-18 64 32v25L14 40-50 8Z"/>
+        <path fill="#4684ee" d="M-50-22-14-40 50-8v30L14 40-50 8Z"/>
+        <path fill="#86baff" d="M-50-22-14-40 50-8 14 10Z"/>
+        <path fill="#194daa" d="M14 10 50-8V22L14 40Z"/>
+        <g fill="none" stroke-width="2.3" stroke-linecap="round">
+          <path stroke="#5b9bfa" d="m-40-22 26-13m-17 18 26-13m-17 17 26-13m-17 18 26-13M-4-4 22-17M5 1 31-12M14 5 40-8"/>
+          <g transform="matrix(1 .5 0 1 -50 -22)">
+            <path stroke="#2860c9" stroke-width="4" d="M7 6v18M15 6v18M23 6v18M31 6v18M39 6v18M47 6v18M55 6v18"/>
+            <path stroke="#84b9ff" d="M9 6v18M17 6v18M25 6v18M33 6v18M41 6v18M49 6v18M57 6v18"/>
+          </g>
+          <g transform="matrix(1 -.5 0 1 14 10)">
+            <path stroke="#74acff" stroke-linejoin="round" d="M4 4H32V26H4ZM18 4V26"/>
+            <path stroke="#b1d7ff" d="M11 4v22M25 4v22M8 16h5m10 0h5"/>
+          </g>
+        </g>
+      </g>
+      <text y="73">Docker sandbox</text>
+    </g>
+    <g id="inference" transform="translate(135 328)">
+      <ellipse cy="35" rx="45" ry="9" fill="#274d86" opacity=".12" filter="url(#blur)"/>
+      <g transform="scale(0.9)">
+        <g transform="translate(0 22)" stroke-linejoin="round">
+          <path d="M-57 0 0 -28 57 0v6L0 34 -57 6Z" fill="#62c3b6"/>
+          <path d="M-57 0 0 28V34L-57 6Z" fill="#98e0d5"/>
+          <path d="M-57 0 0 -28 57 0 0 28Z" fill="#d9f6f0"/>
+        </g>
+        <g transform="translate(0 6)">
+          <g transform="translate(0 5)" stroke-linejoin="round">
+            <path d="M-42 0 0 -21 42 0v15L0 36 -42 15Z" fill="#087972"/>
+            <path d="M-42 0 0 21V36L-42 15Z" fill="#309e94"/>
+            <path d="M-42 0 0 -21 42 0 0 21Z" fill="#51cfc1"/>
+          </g>
+          <g transform="translate(0 0)" stroke-linejoin="round">
+            <path d="M-48 0 0 -24 48 0v15L0 39 -48 15Z" fill="#17988d"/>
+            <path d="M-48 0 0 24V39L-48 15Z" fill="#42caba"/>
+            <path d="M-48 0 0 -24 48 0 0 24Z" fill="#a6f3e5"/>
+          </g>
+          <path fill="#0b8177" d="m-42 6 24 12v6L-42 12Z"/>
+          <path fill="#cdfcf2" d="m-40 8 14 7v2L-40 10Z"/>
+          <ellipse fill="#edffcd" cx="-9" cy="27" rx="2" ry="2.4"/>
+          <path d="M12 22v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M17 19.5v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M22 17v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M27 14.5v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M32 12v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M37 9.5v6" stroke="#07675e" stroke-width="1.8"/>
+        </g>
+        <g transform="translate(0 -14)">
+          <g transform="translate(0 5)" stroke-linejoin="round">
+            <path d="M-42 0 0 -21 42 0v15L0 36 -42 15Z" fill="#087972"/>
+            <path d="M-42 0 0 21V36L-42 15Z" fill="#309e94"/>
+            <path d="M-42 0 0 -21 42 0 0 21Z" fill="#51cfc1"/>
+          </g>
+          <g transform="translate(0 0)" stroke-linejoin="round">
+            <path d="M-48 0 0 -24 48 0v15L0 39 -48 15Z" fill="#17988d"/>
+            <path d="M-48 0 0 24V39L-48 15Z" fill="#42caba"/>
+            <path d="M-48 0 0 -24 48 0 0 24Z" fill="#a6f3e5"/>
+          </g>
+          <path fill="#0b8177" d="m-42 6 24 12v6L-42 12Z"/>
+          <path fill="#cdfcf2" d="m-40 8 14 7v2L-40 10Z"/>
+          <ellipse fill="#edffcd" cx="-9" cy="27" rx="2" ry="2.4"/>
+          <path d="M12 22v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M17 19.5v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M22 17v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M27 14.5v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M32 12v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M37 9.5v6" stroke="#07675e" stroke-width="1.8"/>
+        </g>
+        <g transform="translate(0 -34)">
+          <g transform="translate(0 5)" stroke-linejoin="round">
+            <path d="M-42 0 0 -21 42 0v15L0 36 -42 15Z" fill="#087972"/>
+            <path d="M-42 0 0 21V36L-42 15Z" fill="#309e94"/>
+            <path d="M-42 0 0 -21 42 0 0 21Z" fill="#51cfc1"/>
+          </g>
+          <g transform="translate(0 0)" stroke-linejoin="round">
+            <path d="M-48 0 0 -24 48 0v15L0 39 -48 15Z" fill="#17988d"/>
+            <path d="M-48 0 0 24V39L-48 15Z" fill="#42caba"/>
+            <path d="M-48 0 0 -24 48 0 0 24Z" fill="#a6f3e5"/>
+          </g>
+          <path fill="#0b8177" d="m-42 6 24 12v6L-42 12Z"/>
+          <path fill="#cdfcf2" d="m-40 8 14 7v2L-40 10Z"/>
+          <ellipse fill="#edffcd" cx="-9" cy="27" rx="2" ry="2.4"/>
+          <path d="M12 22v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M17 19.5v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M22 17v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M27 14.5v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M32 12v6" stroke="#07675e" stroke-width="1.8"/>
+          <path d="M37 9.5v6" stroke="#07675e" stroke-width="1.8"/>
+        </g>
+        <g transform="translate(0 -34) scale(1 .5) rotate(45)" stroke="#25a897" stroke-width="3.5" stroke-linecap="round">
+          <path d="M-14 -10h28"/>
+          <path d="M-14 -5h28"/>
+          <path d="M-14 0h28"/>
+          <path d="M-14 5h28"/>
+          <path d="M-14 10h28"/>
+        </g>
+      </g>
+      <text y="73">AReaL proxy + SGLang</text>
+    </g>
+    <g id="agent" transform="translate(500 328)">
+      <ellipse cy="35" rx="45" ry="9" fill="#274d86" opacity=".12" filter="url(#blur)"/>
+      <g transform="scale(0.95)">
+        <g transform="translate(0 16)" stroke-linejoin="round">
+          <path d="M-52 0 0 -26 52 0v8L0 34 -52 8Z" fill="#7e55da"/>
+          <path d="M-52 0 0 26V34L-52 8Z" fill="#b298fa"/>
+          <path d="M-52 0 0 -26 52 0 0 26Z" fill="#e1d7ff"/>
+        </g>
+        <g stroke-linejoin="round">
+          <path d="M0-22V-43" stroke="#6538bc" stroke-width="4"/>
+          <circle cy="-45" r="6" fill="#ad87ff"/>
+          <rect x="-45" y="-12" width="14" height="24" rx="6" fill="#9870f8"/>
+          <rect x="30" y="-12" width="14" height="24" rx="6" fill="#6939c8"/>
+          <rect x="-35" y="-31" width="73" height="57" rx="19" fill="#7851d8"/>
+          <rect x="-38" y="-32" width="72" height="54" rx="17" fill="white" stroke="#bfa3ff" stroke-width="2"/>
+          <rect x="-30" y="-23" width="56" height="36" rx="13" fill="#362662"/>
+          <path d="M-15-11v8M11-11v8" stroke="#90ffe9" stroke-width="6" stroke-linecap="round"/>
+          <path d="M-7 1q5 5 10 0" fill="none" stroke="#c7baff" stroke-width="2.5" stroke-linecap="round"/>
+        </g>
+      </g>
+      <text y="73">CamelHarborAgent</text>
+    </g>
+    <g id="shell" transform="translate(888 328)">
+      <ellipse cy="35" rx="45" ry="9" fill="#274d86" opacity=".12" filter="url(#blur)"/>
+      <g transform="scale(0.98)">
+        <path fill="#158d9f" d="M-55 15 0-12 55 15v8L0 50-55 23Z"/>
+        <path fill="#62c7d7" d="M-55 15 0 42v8L-55 23Z"/>
+        <path fill="#c4f1fa" d="M-55 15 0-12 55 15 0 42Z"/>
+        <g transform="matrix(1 -.25 0 1 0 -5)">
+          <rect x="-43" y="-34" width="82" height="63" rx="8" fill="#16788f"/>
+          <rect x="-38" y="-35" width="82" height="63" rx="8" fill="#37b8cc"/>
+          <rect x="-33" y="-19" width="72" height="42" rx="4" fill="#123b5c"/>
+          <circle cx="-28" cy="-27" r="2.6" fill="#e6feff"/>
+          <circle cx="-19" cy="-27" r="2.6" fill="#beeff8"/>
+          <circle cx="-10" cy="-27" r="2.6" fill="#92dfef"/>
+          <path fill="none" stroke="#8bffea" stroke-linecap="round" stroke-linejoin="round" stroke-width="4.6" d="M-18-9-7 1-18 11M1 11h18"/>
+        </g>
+      </g>
+      <text y="73">Sandbox shell</text>
+    </g>
+    <g id="tests" transform="translate(888 535)">
+      <ellipse cy="35" rx="45" ry="9" fill="#274d86" opacity=".12" filter="url(#blur)"/>
+      <g transform="scale(0.94)">
+        <g transform="translate(0 17)" stroke-linejoin="round">
+          <path d="M-52 0 0 -26 52 0v7L0 33 -52 7Z" fill="#ee7955"/>
+          <path d="M-52 0 0 26V33L-52 7Z" fill="#ffac91"/>
+          <path d="M-52 0 0 -26 52 0 0 26Z" fill="#ffded2"/>
+        </g>
+        <g transform="translate(0 12)" stroke-linejoin="round">
+          <path d="M-41 0 0 -20.5 41 0v6L0 26.5 -41 6Z" fill="#e96742"/>
+          <path d="M-41 0 0 20.5V26.5L-41 6Z" fill="#f69671"/>
+          <path d="M-41 0 0 -20.5 41 0 0 20.5Z" fill="#ffc6ae"/>
+        </g>
+        <g transform="matrix(1,-.43,0,1,1,0)">
+          <rect x="-32" y="-41" width="57" height="68" rx="6" fill="#d44a2c"/>
+          <rect x="-26" y="-39" width="57" height="68" rx="6" fill="#fc784d"/>
+          <rect x="-20" y="-32" width="45" height="54" rx="3" fill="#fff3e8"/>
+          <rect x="-9" y="-43" width="23" height="12" rx="3" fill="#d24b24"/>
+          <rect x="-7" y="-43" width="22" height="10" rx="3" fill="#ffac80"/>
+          <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m-9-10 8 8 14-16" stroke="#f47743" stroke-width="4.8"/>
+            <path d="M-11 8H15M-11 14H8" stroke="#ffbf9c" stroke-width="3.1"/>
+          </g>
+        </g>
+      </g>
+      <text y="73">tests/test.sh</text>
+    </g>
+    <g id="groups" transform="translate(500 535)">
+      <ellipse cy="35" rx="45" ry="9" fill="#274d86" opacity=".12" filter="url(#blur)"/>
+      <g transform="scale(0.92)">
+        <g transform="translate(0 18)" stroke-linejoin="round">
+          <path d="M-54 0 0 -27 54 0v7L0 34 -54 7Z" fill="#50bdab"/>
+          <path d="M-54 0 0 27V34L-54 7Z" fill="#87dac8"/>
+          <path d="M-54 0 0 -27 54 0 0 27Z" fill="#cef5ec"/>
+        </g>
+        <g transform="translate(-30 -26)" stroke-linejoin="round">
+          <path d="M-10 0 0 -5 10 0v29L0 34 -10 29Z" fill="#0c8d7f"/>
+          <path d="M-10 0 0 5V34L-10 29Z" fill="#22aa99"/>
+          <path d="M-10 0 0 -5 10 0 0 5Z" fill="#53d7c3"/>
+        </g>
+        <g transform="translate(-10 -39)" stroke-linejoin="round">
+          <path d="M-10 0 0 -5 10 0v50L0 55 -10 50Z" fill="#0c8d7f"/>
+          <path d="M-10 0 0 5V55L-10 50Z" fill="#22aa99"/>
+          <path d="M-10 0 0 -5 10 0 0 5Z" fill="#53d7c3"/>
+        </g>
+        <g transform="translate(10 -6)" stroke-linejoin="round">
+          <path d="M-10 0 0 -5 10 0v25L0 30 -10 25Z" fill="#0c8d7f"/>
+          <path d="M-10 0 0 5V30L-10 25Z" fill="#22aa99"/>
+          <path d="M-10 0 0 -5 10 0 0 5Z" fill="#53d7c3"/>
+        </g>
+        <g transform="translate(30 -11)" stroke-linejoin="round">
+          <path d="M-10 0 0 -5 10 0v38L0 43 -10 38Z" fill="#0c8d7f"/>
+          <path d="M-10 0 0 5V43L-10 38Z" fill="#22aa99"/>
+          <path d="M-10 0 0 -5 10 0 0 5Z" fill="#53d7c3"/>
+        </g>
+      </g>
+      <text y="73">Group filter</text>
+    </g>
+    <g id="actor" transform="translate(135 535)">
+      <ellipse cy="35" rx="45" ry="9" fill="#274d86" opacity=".12" filter="url(#blur)"/>
+      <g transform="scale(0.93)">
+        <g transform="translate(0 16)" stroke-linejoin="round">
+          <path d="M-58 0 0 -29 58 0v7L0 36 -58 7Z" fill="#9678e3"/>
+          <path d="M-58 0 0 29V36L-58 7Z" fill="#c7b1ff"/>
+          <path d="M-58 0 0 -29 58 0 0 29Z" fill="#ede6ff"/>
+        </g>
+        <g transform="translate(0 2) scale(1 .5) rotate(45)" fill="#8665d0">
+          <g transform="rotate(0)">
+            <rect x="-32" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="-23.5" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="-15" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="-6.5" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="2" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="10.5" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="19" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="27.5" y="-48" width="5.5" height="12" rx="1.5"/>
+          </g>
+          <g transform="rotate(90)">
+            <rect x="-32" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="-23.5" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="-15" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="-6.5" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="2" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="10.5" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="19" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="27.5" y="-48" width="5.5" height="12" rx="1.5"/>
+          </g>
+          <g transform="rotate(180)">
+            <rect x="-32" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="-23.5" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="-15" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="-6.5" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="2" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="10.5" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="19" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="27.5" y="-48" width="5.5" height="12" rx="1.5"/>
+          </g>
+          <g transform="rotate(270)">
+            <rect x="-32" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="-23.5" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="-15" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="-6.5" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="2" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="10.5" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="19" y="-48" width="5.5" height="12" rx="1.5"/>
+            <rect x="27.5" y="-48" width="5.5" height="12" rx="1.5"/>
+          </g>
+        </g>
+        <g transform="translate(0 -9)" stroke-linejoin="round">
+          <path d="M-54 0 0 -27 54 0v13L0 40 -54 13Z" fill="#6437c3"/>
+          <path d="M-54 0 0 27V40L-54 13Z" fill="#956bee"/>
+          <path d="M-54 0 0 -27 54 0 0 27Z" fill="#ba9af9"/>
+        </g>
+        <g transform="translate(0 -13)" stroke-linejoin="round">
+          <path d="M-46 0 0 -23 46 0v5L0 28 -46 5Z" fill="#522da6"/>
+          <path d="M-46 0 0 23V28L-46 5Z" fill="#6743c9"/>
+          <path d="M-46 0 0 -23 46 0 0 23Z" fill="#936df1"/>
+        </g>
+        <g transform="translate(0 -14) scale(1 .5) rotate(45)">
+          <g transform="rotate(0)">
+            <rect x="-26" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="-16" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="-6" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="4" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="14" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+          </g>
+          <g transform="rotate(90)">
+            <rect x="-26" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="-16" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="-6" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="4" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="14" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+          </g>
+          <g transform="rotate(180)">
+            <rect x="-26" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="-16" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="-6" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="4" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="14" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+          </g>
+          <g transform="rotate(270)">
+            <rect x="-26" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="-16" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="-6" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="4" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+            <rect x="14" y="-30" width="7" height="5" fill="#eadcff" rx="1"/>
+          </g>
+        </g>
+        <g transform="translate(0 -25)" stroke-linejoin="round">
+          <path d="M-30 0 0 -15 30 0v12L0 27 -30 12Z" fill="#7953e5"/>
+          <path d="M-30 0 0 15V27L-30 12Z" fill="#af8bff"/>
+          <path d="M-30 0 0 -15 30 0 0 15Z" fill="#d7caff"/>
+        </g>
+        <g transform="translate(0 -25) scale(1 .5) rotate(45)">
+          <rect x="-13" y="-13" width="8" height="8" fill="#9473f5" rx="1"/>
+          <rect x="-4" y="-13" width="8" height="8" fill="#9473f5" rx="1"/>
+          <rect x="5" y="-13" width="8" height="8" fill="#9473f5" rx="1"/>
+          <rect x="-13" y="-4" width="8" height="8" fill="#9473f5" rx="1"/>
+          <rect x="-4" y="-4" width="8" height="8" fill="#9473f5" rx="1"/>
+          <rect x="5" y="-4" width="8" height="8" fill="#9473f5" rx="1"/>
+          <rect x="-13" y="5" width="8" height="8" fill="#9473f5" rx="1"/>
+          <rect x="-4" y="5" width="8" height="8" fill="#9473f5" rx="1"/>
+          <rect x="5" y="5" width="8" height="8" fill="#9473f5" rx="1"/>
+        </g>
+      </g>
+      <text y="73">GRPO update</text>
+    </g>
+  </g>
+</svg>

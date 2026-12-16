@@ -5,6 +5,19 @@ or dataset (e.g. Terminal-Bench 1.0/2.0, `terminal-bench-sample@2.0`, or local
 `harbor-cookbook` recipes) using AReaL's proxy-based GRPO/PPO stack — with **zero edits
 to core `areal/`**.
 
+![Harbor trial with a host-side Camel agent, Docker shell, task tests and GRPO update](harbor_sandbox.svg)
+
+For each sample in the
+[Terminal-Bench 1.0 recipe](configs/tbench1_grpo_qwen35_4b_1gpu.yaml),
+[`HarborAgentWorkflow.run()`](workflow.py) calls `Trial.create()` and `trial.run()`. The
+[Camel agent](camel_harbor_agent.py) runs on the host. It executes shell commands in the
+trial's Docker sandbox via `environment.exec()` and includes the output in the next
+model request through the AReaL proxy.
+
+After the last turn, `tests/test.sh` grades the files in the same sandbox before Harbor
+removes it. AReaL pairs the reward with the token IDs and logprobs recorded by the proxy
+and trains on groups with mixed rewards.
+
 ## Historical RL Training Curve (`Qwen/Qwen3.5-4B` on Terminal-Bench 1.0, 1× H100)
 
 The plot below records a **historical 25-step Dr. GRPO run**
